@@ -1,0 +1,28 @@
+# ============================================================
+# 天弘智能投研 Agent —— 依赖清单
+# ============================================================
+# 说明：
+# 本项目复用黑马项目的 Python 环境（解释器名 langchain1.2，Python 3.10），
+# 该环境已包含 langchain / langgraph / streamlit 等。
+# 以下为完整依赖列表，其中标注【新增】的是黑马环境里没有、需要额外安装的。
+
+# ---------- 后端框架（新增） ----------
+fastapi
+uvicorn[standard]
+
+# ---------- 前端 ----------
+streamlit
+
+# ---------- LangChain 全家桶 ----------
+langchain
+langgraph
+langchain-core
+langchain-community
+langchain-text-splitters
+langchain-chroma
+
+# ---------- DeepSeek 调用（OpenAI 兼容接口，新增） ----------
+langchain-openai
+
+# ---------- 配置读取（新增） ----------
+python-dotenv
