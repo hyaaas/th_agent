@@ -26,3 +26,6 @@ langchain-openai
 
 # ---------- 配置读取（新增） ----------
 python-dotenv
+
+# ---------- JWT 认证（新增） ----------
+pyjwt

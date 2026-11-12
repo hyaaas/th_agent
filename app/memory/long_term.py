@@ -1,76 +1,150 @@
 """
 长期记忆模块
-==========
-长期记忆 = 跨会话的用户画像/偏好，存持久化库。
+============
+长期记忆 = 跨会话的用户画像/偏好，存持久化向量库（Chroma）。
 
-【本项目】用内存字典模拟持久化存储。
-【真实项目】存向量库 / Postgres，通过"提炼 + 检索注入"机制管理。
+【存储】通过 memory_store.py 的工厂创建，按 user_id 隔离：
+- 每条记忆 = content(fact) + metadata(user_id / type / created_at)
+- 检索时按 user_id 过滤，防止 A 用户偏好被 B 用户召回
 
-关键机制（之前聊过的长短期记忆体系）：
-1. 提炼（写入）：从对话中提炼稳定事实，写入长期记忆
-2. 检索注入（读取）：新会话时检索相关记忆，注入 prompt
+完整闭环（两条路径，缺一不可）：
+1. 提炼（写路径）：从对话历史提炼稳定事实，写入长期记忆 —— extract_from_history
+2. 检索注入（读路径）：新会话时检索相关记忆，注入 prompt —— search / build_memory_context
+
+【提炼时机】（真实项目三选一，本项目采用"会话结束"方案：
+由 DELETE /api/session 挂 FastAPI BackgroundTasks 调 extract_session_memory
+对该会话全量历史提炼一次；每轮/每 N 轮的备选方案见 react_agent.py execute 内注释）
+- 会话结束：离线异步提炼，最经典、最可靠 ← 本项目采用
+- 每 N 轮：固定间隔增量提炼，防止长会话遗漏
+- 流式实时：边聊边提炼（Mem0 / ChatGPT 记忆的做法）
 """
+import json
 from typing import List, Dict
+
+from app.core.config import config
+from app.core.llm_client import chat_model
+from app.prompt.templates import build_extract_memory_prompt
+from app.observability.tracer import logger
+from app.memory.memory_store import create_memory_store
+
+# 去重判断的距离阈值：距离小于它，视为"已存在相似记忆"，不再重复写入
+# 说明：Mock 模式下完全相同距离=0、不同距离=1，此阈值只能识别"完全相同"；
+# 真实 embedding 下，需按实际距离函数（余弦距离 0~2）调小阈值实现语义去重
+SIMILARITY_THRESHOLD = 0.1
 
 
 class LongTermMemory:
     """
     长期记忆：跨会话的用户画像/偏好。
 
-    特点：持久、跨会话、按需检索注入（对应"长期"的语义）。
+    特点：持久、跨会话、按 user_id 隔离、按需检索注入（对应"长期"的语义）。
     """
 
     def __init__(self):
-        # 内存存储（真实项目：向量库 / Postgres）
-        # 每条形如 {"fact": "...", "type": "偏好|事实|决策"}
-        self._memories: List[Dict] = []
+        # 通过工厂创建存储（Chroma 或 Mock），统一接口
+        self._store = create_memory_store()
 
-    def add(self, fact: str, fact_type: str = "偏好") -> None:
+    # ==================== 写路径：提炼写入 ====================
+
+    def add(self, fact: str, fact_type: str = "偏好", user_id: str = "default") -> bool:
         """
-        写入一条长期记忆。
+        写入一条长期记忆（带去重），对外的唯一写入入口。
+
+        流程：先检索该用户"最相似的已有记忆"，距离小于阈值说明已存在（重复），
+        跳过不写；否则作为新记忆写入持久化库。
+
+        【注意】self._store.add 是【存储层】的原始写库方法
+        （Mock 内存 append / Chroma add_texts），与本类的 add 不是同一个方法，
+        这里不存在循环调用。
 
         Args:
-            fact: 记忆内容（提炼出的稳定事实）
+            fact: 记忆内容
             fact_type: 记忆类型（偏好/事实/决策）
-        """
-        # 真实项目：这里应做去重合并（相似度比对，冲突则更新）
-        self._memories.append({"fact": fact, "type": fact_type})
-
-    def search(self, query: str, top_k: int = 3) -> List[Dict]:
-        """
-        检索相关记忆（读取路径）。
-
-        真实项目：向量检索（语义召回）。
-        本项目：简单关键词匹配模拟。
-
-        Args:
-            query: 查询文本
-            top_k: 返回条数
+            user_id: 用户标识（隔离维度）
 
         Returns:
-            List[Dict]: 相关记忆列表
+            bool: True 表示写入了一条新记忆，False 表示重复被跳过
         """
-        results = [m for m in self._memories if query in m["fact"]]
-        return results[:top_k] if results else self._memories[:top_k]
+        # 去重判断：检索该用户最相似的已有记忆
+        scored = self._store.search_with_score(fact, user_id, k=1)
+        if scored:
+            _, distance = scored[0]
+            # 距离小于阈值 → 已存在相似记忆，去重跳过（不重复写）
+            if distance < SIMILARITY_THRESHOLD:
+                return False
+        # 全新记忆：调用【存储层】真正写入持久化库
+        self._store.add(fact, user_id, fact_type)
+        return True
 
-    def get_all(self) -> List[Dict]:
-        """获取全部长期记忆"""
-        return self._memories
-
-    def build_memory_context(self, query: str, top_k: int = 3) -> str:
+    def extract_from_history(self, messages_text: str, user_id: str = "default") -> List[Dict]:
         """
-        构建"记忆注入文本"（检索注入）。
+        长期记忆"写路径"：从对话历史提炼稳定事实并写入持久化库。
 
-        把检索到的相关记忆拼成一段文本，用于注入 system prompt。
+        调用 LLM，让模型从对话中挑出"值得长期记住的用户信息"，
+        输出若干条 {fact, type}，再逐条去重合并写入长期库。
+        这是让长期记忆"自动生长"的关键动作（否则只能手动 add）。
+
+        Args:
+            messages_text: 拼接后的对话历史文本
+            user_id: 用户标识（记忆归属这个用户）
+
+        Returns:
+            List[Dict]: 本次提炼出的"新记忆"列表（已存在的重复项不计入）
+        """
+        # Mock 模式下 LLM 返回假数据，无法真正提炼，直接跳过
+        if config.use_mock:
+            logger.info("[long term memory] Mock 模式，跳过提炼")
+            return []
+
+        # 构造提炼提示词，调 LLM 提炼
+        prompt = build_extract_memory_prompt(messages_text)
+        raw = chat_model.invoke(prompt).content.strip()
+
+        # 解析 LLM 返回的 JSON 数组（模型可能返回非法格式，需容错）
+        try:
+            facts = json.loads(raw)
+            if not isinstance(facts, list):
+                raise ValueError("返回不是数组")
+        except (json.JSONDecodeError, ValueError):
+            logger.warning(f"[long term memory] 提炼结果解析失败：{raw[:100]}")
+            return []
+
+        # 逐条去重合并写入，记录真正新增的记忆
+        new_facts: List[Dict] = []
+        for item in facts:
+            fact = str(item.get("fact", "")).strip()
+            fact_type = item.get("type", "偏好")
+            if not fact:
+                continue
+            if self.add(fact, fact_type, user_id):
+                new_facts.append({"fact": fact, "type": fact_type})
+
+        if new_facts:
+            logger.info(f"[long term memory] 提炼出 {len(new_facts)} 条新记忆")
+        return new_facts
+
+    # ==================== 读路径：检索注入 ====================
+
+    def get_all(self, user_id: str = "default") -> List[Dict]:
+        """获取某用户全部长期记忆（供 /api/memory 展示）"""
+        return self._store.get_all(user_id)
+
+    def build_memory_context(self, query: str, user_id: str = "default", top_k: int = 3) -> str:
+        """
+        构建"记忆注入文本"（读路径：检索注入）。
+
+        直接检索存储层、拼成注入文本：把相关记忆拼成一段"已知用户信息"，
+        供 react_agent 注入到 query 前面，让模型了解用户长期背景/偏好。
 
         Args:
             query: 当前查询
+            user_id: 用户标识
             top_k: 召回条数
 
         Returns:
-            str: 记忆注入文本
+            str: 记忆注入文本（无相关记忆时返回空串）
         """
-        memories = self.search(query, top_k)
+        memories = self._store.search(query, user_id, k=top_k)
         if not memories:
             return ""
         return "已知用户信息：\n" + "\n".join(m["fact"] for m in memories)

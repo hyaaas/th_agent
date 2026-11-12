@@ -1,93 +1,91 @@
 """
-上下文工程模块
-============
-管理"喂给 LLM 的上下文"，实现预算 / 窗口 / 组装。
+上下文工程模块（已弃用，保留作概念参考）
+========================================
+⚠️ 本模块的"滑窗裁剪"已被官方 SummarizationMiddleware（摘要压缩）替代，
+   默认不再被 Agent 接入（见 app/agent/react_agent.py）。
 
-核心思想：把上下文窗口当成一笔需要主动管理的预算，
-分层（system / 历史 / 检索结果）、按需、受控地组装，
-而不是"东西越堆越多、快满了再临时救火"。
+【为何弃用滑窗裁剪】
+滑窗裁剪是"从最新往回保留、超预算直接丢弃最旧消息"，会不可逆地丢掉
+早期关键信息（如用户最初的目标、已完成的决策）。摘要压缩则把旧消息
+用 LLM 提炼成摘要替换，既省 token 又保留语义。
 
-提供的能力：
-1. estimate_tokens  token 估算
-2. trim_history     窗口管理（只保留最近 N 条 / 超预算截断）
-3. build_messages   统一组装最终 messages
+【历史说明】原用于管理"喂给 LLM 的上下文"，实现预算 / 窗口管理，
+核心思想是：把上下文窗口当成一笔需要主动管理的预算。
+如仍需要 token 估算能力，可复用本模块的 estimate_tokens / should_trim / trim_messages。
 """
-from typing import List, Dict
+from typing import List, Sequence
+
+from langchain_core.messages import BaseMessage
+from langchain_core.messages.utils import count_tokens_approximately
 
 
 class ContextManager:
-    """上下文管理器：预算 + 窗口 + 组装"""
+    """上下文管理器：预算 + 窗口管理"""
 
-    def __init__(self, max_tokens: int = 8000, history_budget: int = 4000):
+    def __init__(self, max_tokens: int = 4000):
         """
         Args:
-            max_tokens: 上下文总预算（token 上限）
-            history_budget: 历史消息的预算（给历史留多少 token）
+            max_tokens: 历史消息的 token 预算（超过才触发裁剪）。
+                        真实项目取模型 context window 的约 70~80%。
         """
         self.max_tokens = max_tokens
-        self.history_budget = history_budget
 
-    def estimate_tokens(self, text: str) -> int:
+    def estimate_tokens(self, messages: Sequence[BaseMessage]) -> int:
         """
-        粗略估算 token 数。
+        估算消息列表的 token 数。
 
-        真实项目：用 tiktoken 等分词器精确计算。
-        本项目：按字符数粗略估算。
+        真实项目：用 tiktoken 等分词器精确计算，或用模型的
+        get_num_tokens_from_messages 精确统计。
+        本项目：用 LangChain 的 count_tokens_approximately 近似估算。
 
         Args:
-            text: 文本
+            messages: 消息列表
 
         Returns:
             int: 估算的 token 数
         """
-        return len(text)
+        return count_tokens_approximately(list(messages))
 
-    def trim_history(self, messages: List[Dict], budget: int = None) -> List[Dict]:
+    def should_trim(self, messages: Sequence[BaseMessage]) -> bool:
         """
-        窗口管理：从最新往回保留，直到预算用完（保证最近的留着）。
+        判断是否需要裁剪（是否超出 token 预算）。
 
         Args:
-            messages: 历史消息列表
-            budget: 预算，默认用 history_budget
+            messages: 消息列表
 
         Returns:
-            List[Dict]: 裁剪后的消息列表
+            bool: True 表示超预算、需要裁剪
         """
-        budget = budget if budget is not None else self.history_budget
+        return self.estimate_tokens(messages) > self.max_tokens
+
+    def trim_messages(
+        self,
+        messages: Sequence[BaseMessage],
+        budget: int = None,
+    ) -> List[BaseMessage]:
+        """
+        滑动窗口裁剪：从最新一条往回保留，直到预算用完（保证最近的保留）。
+
+        真实项目：可用 LangChain 的 trim_messages 工具，或摘要压缩
+        （把最旧的消息用 LLM 摘要成一段替换）。本项目用滑窗策略。
+
+        Args:
+            messages: 消息列表
+            budget: token 预算，默认用 max_tokens
+
+        Returns:
+            List[BaseMessage]: 裁剪后的消息列表
+        """
+        budget = budget if budget is not None else self.max_tokens
         kept, used = [], 0
         # 从最新的一条往回加，保证最近的消息一定保留
         for msg in reversed(messages):
-            t = self.estimate_tokens(msg.get("content", ""))
+            t = count_tokens_approximately([msg])
             if used + t > budget:
                 break  # 预算用完，更早的消息丢弃
             kept.insert(0, msg)
             used += t
         return kept
-
-    def build_messages(self, system: str, history: List[Dict], context: str = "") -> List[Dict]:
-        """
-        统一组装最终 messages。
-
-        顺序（重要的缓存优化技巧）：
-        system（固定）→ 参考资料（本轮检索，变化）→ 历史（裁剪后）
-        固定的放前面，利于 prompt 缓存命中。
-
-        Args:
-            system: system 提示词
-            history: 历史消息
-            context: 检索到的参考资料文本
-
-        Returns:
-            List[Dict]: 组装好的 messages
-        """
-        # 先裁剪历史
-        trimmed = self.trim_history(history)
-
-        messages = [{"role": "system", "content": system}]
-        if context:
-            messages.append({"role": "user", "content": f"参考资料：\n{context}"})
-        messages.extend(trimmed)
-        return messages
 
 
 # 全局共享的上下文管理器实例

@@ -47,6 +47,23 @@ class Config:
     # Chroma 集合名（一个集合相当于一张"向量表"）
     CHROMA_COLLECTION_NAME = os.getenv("CHROMA_COLLECTION_NAME", "th_agent")
 
+    # 长期记忆集合名（与文档集合分开，避免知识文档和用户记忆混在一起）
+    CHROMA_MEMORY_COLLECTION_NAME = os.getenv("CHROMA_MEMORY_COLLECTION_NAME", "th_agent_memory")
+
+    # ---------- JWT 认证配置 ----------
+    # 签名密钥：真实项目从密钥管理系统（如 Vault/KMS）读取，绝不能硬编码
+    JWT_SECRET = os.getenv("JWT_SECRET", "change-me-in-production")
+    # 签名算法（HS256 为对称加密，生产常用 RS256 非对称）
+    JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
+    # token 有效期（分钟）
+    JWT_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", "60"))
+
+    # ---------- 可观测配置 ----------
+    # 是否启用真实上报（LangSmith）。
+    # true  → 上报到 LangSmith（需安装 langsmith 包）
+    # false → 使用 NoopTracer（空实现，零依赖，默认）
+    ENABLE_TRACING = os.getenv("ENABLE_TRACING", "false").lower() in ("true", "1", "yes")
+
     # ---------- 是否启用 Mock 模式 ----------
     @property
     def use_mock(self) -> bool:

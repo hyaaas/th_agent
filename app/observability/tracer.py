@@ -1,69 +1,125 @@
 """
 可观测模块
-========
-Agent 的可观测性：trace（链路追踪）、日志、token 用量统计。
+=========
+基于 OpenTelemetry + LangSmith 的可观测，通过"抽象 + 工厂 + 配置开关"实现。
 
-【为什么 Agent 尤其需要可观测】
-Agent 是非确定性的（同一问题可能走不同路径），
-所以比普通服务更需要追踪"它到底做了什么、调了什么工具、花了多少 token"。
+【设计模式】门面 + 依赖倒置
+- Tracer 抽象接口：record_tool_call / record_llm_call / get_summary
+- NoopTracer：不上报（开关关闭，空实现，仅本地 debug 日志）
+- LangSmithTracer：真实上报（延迟 import langsmith，未安装则降级日志）
 
-【真实项目】用 LangSmith / Langfuse / Phoenix 等平台。
-【本项目】用 logging + 内存 trace 记录，演示可观测性的核心思路。
+外部代码只 import 全局 tracer 实例，调 tracer.record_xxx(...)，
+完全不感知"是否上报"——开关判断只在 create_tracer 工厂里出现一次，
+埋点代码里没有任何 if-else。
+
+【为什么这样设计】
+1. 埋点调用点（中间件/Agent）零 if-else，开关收敛到工厂一处
+2. 不装 langsmith 也能跑（默认 NoopTracer 零依赖）
+3. 将来换后端（Langfuse 等）加一个类即可，外部代码零改动
+
+【真实项目】用 OpenTelemetry 埋点 + LangSmith/Langfuse 平台存储展示，
+Agent 主流程只负责"产生 trace 数据"，数据链路是剥离的（异步上报）。
 """
 import logging
-import time
-from typing import List, Dict
+from abc import ABC, abstractmethod
+from typing import Any, Dict
 
-# 配置日志
+from app.core.config import config
+
+# 全局日志（供其他模块复用）
 logger = logging.getLogger("th_agent")
 
-# 内存 trace 记录（真实项目：上报到 LangSmith/Langfuse）
-trace_records: List[Dict] = []
+
+class Tracer(ABC):
+    """可观测抽象接口：定义埋点的统一方法"""
+
+    @abstractmethod
+    def record_tool_call(self, tool_name: str, args: Any, duration_ms: float) -> None:
+        """记录一次工具调用"""
+
+    @abstractmethod
+    def record_llm_call(self, tokens: int, duration_ms: float) -> None:
+        """记录一次 LLM 调用"""
+
+    @abstractmethod
+    def get_summary(self) -> Dict:
+        """获取 trace 汇总（供 /api/trace 展示）"""
 
 
-def record_tool_call(tool_name: str, args, duration_ms: float) -> None:
+class NoopTracer(Tracer):
     """
-    记录一次工具调用（trace）。
+    不上报实现（开关关闭时的默认值）。
 
-    Args:
-        tool_name: 工具名
-        args: 工具入参
-        duration_ms: 耗时（毫秒）
+    方法为空实现，仅打印 debug 日志；不存任何 trace 数据，
+    零依赖、零开销、也不会出现"全局单例串数据"。
     """
-    record = {
-        "tool": tool_name,
-        "args": args,
-        "duration_ms": round(duration_ms, 2),
-    }
-    trace_records.append(record)
-    logger.info(f"[trace] 工具调用：{tool_name} 耗时 {duration_ms:.2f}ms")
+
+    def record_tool_call(self, tool_name: str, args: Any, duration_ms: float) -> None:
+        # 空实现：不存储、不上报，仅 debug 日志便于本地调试
+        logger.debug(f"[tracer] 工具调用（未上报）: {tool_name} {duration_ms:.2f}ms")
+
+    def record_llm_call(self, tokens: int, duration_ms: float) -> None:
+        # 空实现：不存储、不上报
+        logger.debug(f"[tracer] LLM 调用（未上报）: {tokens} tokens {duration_ms:.2f}ms")
+
+    def get_summary(self) -> Dict:
+        # 未开启上报，本地无 trace 数据
+        return {"tracing": "disabled"}
 
 
-def record_llm_call(tokens: int, duration_ms: float) -> None:
+class LangSmithTracer(Tracer):
     """
-    记录一次 LLM 调用。
+    真实上报实现（开关打开时启用，本项目默认不用）。
 
-    Args:
-        tokens: 消耗的 token 数
-        duration_ms: 耗时（毫秒）
+    延迟 import langsmith：只有实例化本类时才加载依赖，
+    未安装则降级为本地日志（不崩溃）。
     """
-    record = {"type": "llm", "tokens": tokens, "duration_ms": round(duration_ms, 2)}
-    trace_records.append(record)
-    logger.info(f"[trace] LLM 调用：{tokens} tokens 耗时 {duration_ms:.2f}ms")
+
+    def __init__(self):
+        # 延迟 import + try-except：没装 langsmith 就降级
+        self._client = self._init_client()
+
+    def _init_client(self):
+        """初始化 LangSmith 客户端；未安装则返回 None 降级"""
+        try:
+            from langsmith import Client
+            return Client()
+        except ImportError:
+            logger.warning("[tracer] langsmith 未安装，降级为本地日志")
+            return None
+
+    def record_tool_call(self, tool_name: str, args: Any, duration_ms: float) -> None:
+        # 真实上报：创建 run/span 上报到 LangSmith（此处为示意）
+        if self._client:
+            logger.info(f"[tracer] 工具调用上报 LangSmith: {tool_name}")
+            # 真实实现：self._client.create_run(...) 或 OpenTelemetry span
+        else:
+            logger.debug(f"[tracer] 工具调用（降级日志）: {tool_name}")
+
+    def record_llm_call(self, tokens: int, duration_ms: float) -> None:
+        if self._client:
+            logger.info(f"[tracer] LLM 调用上报 LangSmith: {tokens} tokens")
+        else:
+            logger.debug(f"[tracer] LLM 调用（降级日志）: {tokens} tokens")
+
+    def get_summary(self) -> Dict:
+        # 数据已上报到 LangSmith 平台，本地不存 trace
+        return {"tracing": "langsmith"}
 
 
-def get_trace_summary() -> Dict:
+def create_tracer() -> Tracer:
     """
-    获取 trace 汇总（工具调用次数、LLM 调用次数、总 token 等）。
+    工厂函数：根据配置返回 LangSmith 或 Noop 实现。
+
+    ★ 这是唯一的 if 开关，埋点代码里没有任何 if-else。
 
     Returns:
-        Dict: 汇总统计
+        Tracer: 可观测实例
     """
-    tool_calls = [r for r in trace_records if "tool" in r]
-    llm_calls = [r for r in trace_records if r.get("type") == "llm"]
-    total_tokens = sum(r.get("tokens", 0) for r in llm_calls)
-    return {
-        "tool_call_count": len(tool_calls),
-        "llm_call_count": len(llm_calls),
-        "total_tokens": total_tokens,
-    }
+    if config.ENABLE_TRACING:
+        return LangSmithTracer()
+    return NoopTracer()
+
+
+# 全局 tracer 实例，其他模块直接 import 使用
+tracer = create_tracer()
