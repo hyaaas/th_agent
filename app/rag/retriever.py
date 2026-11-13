@@ -18,12 +18,8 @@
 from typing import List, Dict
 
 from data.mock_data import RESEARCH_DOCS
-from app.rag.vector_store import create_vector_store
+from app.rag.vector_store import vector_store
 from app.rag.reranker import rerank
-
-# 全局向量库实例
-# 通过工厂函数创建：根据配置自动选 Chroma（真实）或 Mock（内存）
-vector_store = create_vector_store(RESEARCH_DOCS)
 
 
 def keyword_search(query: str, top_k: int = 5) -> List[Dict]:

@@ -8,6 +8,7 @@ FastAPI 路由，对外暴露 Agent 的 HTTP 接口。
 - POST /api/session  创建会话（后端生成 session_id）
 - GET  /api/sessions 列出当前用户的历史会话
 - DELETE /api/session 结束会话（挂后台任务：全量提炼该会话的长期记忆）
+- POST /api/upload   批量上传知识库文档（异步摄入向量库，幂等去重）
 - POST /api/chat     非流式问答（需认证，按 user_id + session_id 做会话级隔离）
 - GET  /api/trace    查看可观测状态
 - GET  /api/memory   查看记忆（需认证，按 user_id 隔离长期记忆、session 隔离短期记忆）
@@ -18,14 +19,20 @@ FastAPI 路由，对外暴露 Agent 的 HTTP 接口。
 - thread_id = f"{user_id}:{session_id}"，同一用户不同会话各自累积历史
 - 前端不直接伪造这两个标识，chat 时会校验 session_id 归属，防止串号越权
 """
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+import shutil
+from pathlib import Path
+
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
 from pydantic import BaseModel
 
 from app.agent.react_agent import agent
 from app.core.auth import get_current_user, create_access_token
+from app.core.config import config
 from app.core.session_store import session_store
 from app.observability.tracer import tracer
 from app.memory.long_term import long_term_memory
+from app.uploadFile.ingest import ingest_document
+from app.uploadFile.loaders import SUPPORTED_EXTENSIONS
 
 router = APIRouter(prefix="/api", tags=["agent"])
 
@@ -118,6 +125,54 @@ def end_session(
     # 响应返回后在后台线程跑全量提炼（内部再经单线程 executor 串行执行）
     background_tasks.add_task(agent.extract_session_memory, user_id, request.session_id)
     return {"status": "session_ended", "memory_extraction": "queued"}
+
+
+@router.post("/upload")
+def upload_documents(
+    background_tasks: BackgroundTasks,
+    files: list[UploadFile] = File(...),
+    user_id: str = Depends(get_current_user),
+):
+    """
+    批量上传公司知识库文档。
+
+    接收一个或多个文件，按后缀选择加载器（.txt/.md/.pdf/.docx），
+    保存到本地 uploads 目录后，用 BackgroundTasks 异步摄入向量库
+    （响应先返回，解析+分块+向量化在后台执行，不阻塞本接口）。
+
+    去重：摄入时用 id = source + 分块序号 做幂等 upsert，重复上传同文档不会重复。
+
+    Args:
+        background_tasks: FastAPI 后台任务队列
+        files: 上传的文件列表
+        user_id: 用户标识（需登录）
+
+    Returns:
+        dict: 已受理 / 被拒绝的文件清单
+    """
+    upload_dir = Path(config.UPLOAD_DIR)
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    accepted, rejected = [], []
+    for f in files:
+        ext = Path(f.filename).suffix.lower()
+        if ext not in SUPPORTED_EXTENSIONS:
+            rejected.append({"filename": f.filename, "reason": "不支持的文件类型"})
+            continue
+        # 先落盘再入队：BackgroundTasks 在响应返回后才读文件，
+        # 若不落盘，UploadFile 随请求结束被关闭，后台就取不到内容了
+        dest = upload_dir / f.filename
+        with dest.open("wb") as out:
+            shutil.copyfileobj(f.file, out)
+        accepted.append(f.filename)
+        background_tasks.add_task(ingest_document, str(dest), f.filename)
+
+    return {
+        "status": "uploading",
+        "accepted": accepted,
+        "rejected": rejected,
+        "note": "文档已受理，正在后台解析入库（幂等去重）",
+    }
 
 
 @router.get("/sessions")

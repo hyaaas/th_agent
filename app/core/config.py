@@ -50,6 +50,25 @@ class Config:
     # 长期记忆集合名（与文档集合分开，避免知识文档和用户记忆混在一起）
     CHROMA_MEMORY_COLLECTION_NAME = os.getenv("CHROMA_MEMORY_COLLECTION_NAME", "th_agent_memory")
 
+    # ---------- Embedding 向量模型配置 ----------
+    # 是否使用真实 Embedding 模型。
+    # true  → 使用 OpenAI 兼容的 Embedding 接口（需配 EMBEDDING_API_KEY）
+    # false → 使用 MockEmbeddings（MD5 伪向量，无需 key，默认）
+    USE_REAL_EMBEDDING = os.getenv("USE_REAL_EMBEDDING", "false").lower() in ("true", "1", "yes")
+
+    # OpenAI 兼容的 Embedding 接口地址（如 SiliconFlow / 智谱 / Qwen，留空走 OpenAI 默认）
+    EMBEDDING_BASE_URL = os.getenv("EMBEDDING_BASE_URL", "")
+
+    # Embedding 模型名（按所用服务商填，如 text-embedding-3-small / BAAI/bge-large-zh-v1.5）
+    EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
+
+    # Embedding API Key（与 DEEPSEEK_API_KEY 可不同；DeepSeek 本身不提供 embedding 接口）
+    EMBEDDING_API_KEY = os.getenv("EMBEDDING_API_KEY", "")
+
+    # ---------- 文档上传配置 ----------
+    # 上传文档的落盘目录（绝对路径）
+    UPLOAD_DIR = os.getenv("UPLOAD_DIR", str(PROJECT_ROOT / "uploads"))
+
     # ---------- JWT 认证配置 ----------
     # 签名密钥：真实项目从密钥管理系统（如 Vault/KMS）读取，绝不能硬编码
     JWT_SECRET = os.getenv("JWT_SECRET", "change-me-in-production")

@@ -3,19 +3,21 @@ Embedding 向量化模块
 ==================
 负责把文本转成向量，用于 RAG 检索。
 
-本项目不调真实 Embedding 模型，因此提供 MockEmbeddings：
-用文本的 MD5 哈希生成"确定性伪向量"，即——相同的文本永远得到相同的向量，
-不同的文本得到不同的向量（模拟真实 embedding 的区分度）。
+支持两种实现，通过配置切换（config.USE_REAL_EMBEDDING）：
+1. OpenAIEmbeddings：真实向量模型（OpenAI 兼容接口，可接 SiliconFlow/智谱/Qwen 等）
+2. MockEmbeddings：MD5 哈希生成的"确定性伪向量"（默认，无需 key）
 
-【格式对齐真实返回】list[list[float]]，保证下游代码不感知差异。
+【格式对齐】两者都实现 LangChain 的 Embeddings 接口，下游代码不感知差异。
 
-真实项目中，这里应换成真实 Embedding 模型，例如：
-    from langchain_community.embeddings import DashScopeEmbeddings  # 阿里
-    # 或其他 BGE / m3e 系列模型的封装
+【注意】向量库里的向量维度由 embedding 模型决定。若中途切换 embedding
+（比如从 Mock 的 8 维伪向量换到真实 1536 维），旧集合维度不匹配，
+需要删除 chroma_db/ 目录重建（或换一个 collection 名）。
 """
 import hashlib
 
 from langchain_core.embeddings import Embeddings
+
+from app.core.config import config
 
 
 class MockEmbeddings(Embeddings):
@@ -68,5 +70,29 @@ class MockEmbeddings(Embeddings):
         return self._embed(text)
 
 
+def create_embedding():
+    """
+    创建 Embedding 实例：按配置返回真实模型或 Mock。
+
+    真实模式要求 USE_REAL_EMBEDDING=true 且已配 EMBEDDING_API_KEY，
+    否则回退 MockEmbeddings（保证无 key 也能跑通流程）。
+
+    Returns:
+        Embeddings: 向量化实例
+    """
+    if config.USE_REAL_EMBEDDING and config.EMBEDDING_API_KEY:
+        # 延迟 import：只有真正用真实 Embedding 时才加载依赖
+        from langchain_openai import OpenAIEmbeddings
+
+        kwargs = {
+            "model": config.EMBEDDING_MODEL,
+            "api_key": config.EMBEDDING_API_KEY,
+        }
+        if config.EMBEDDING_BASE_URL:
+            kwargs["base_url"] = config.EMBEDDING_BASE_URL
+        return OpenAIEmbeddings(**kwargs)
+    return MockEmbeddings()
+
+
 # 全局共享的 Embedding 实例，其他模块直接 import 使用
-embed_model = MockEmbeddings()
+embed_model = create_embedding()
