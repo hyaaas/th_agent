@@ -14,6 +14,8 @@
 
 注意：需要先启动后端（uvicorn app.main:app --reload）。
 """
+import json
+
 import requests
 import streamlit as st
 
@@ -42,6 +44,50 @@ def _end_session(session_id):
         )
     except Exception:
         pass
+
+
+def _stream_chat(query: str, session_id: str):
+    """
+    流式调用后端 SSE 接口，逐段 yield 回答文本（供 st.write_stream 消费）。
+
+    401 时清掉失效 token 并 yield 提示；其余错误码/异常 yield 错误文本。
+    """
+    try:
+        resp = requests.post(
+            f"{BACKEND_URL}/api/chat/stream",
+            json={"query": query, "session_id": session_id},
+            headers=_headers(),
+            stream=True,
+            timeout=60,
+        )
+    except Exception as e:
+        yield f"调用后端失败：{e}\n\n请确认 FastAPI 已启动：`uvicorn app.main:app --reload`"
+        return
+
+    if resp.status_code == 401:
+        # token 失效：清掉凭证回到登录页（外层据此 st.rerun），避免带着坏 token 无限 401
+        st.session_state.pop("token", None)
+        st.session_state.pop("session_id", None)
+        st.session_state["messages"] = []
+        yield "登录已过期，请重新登录"
+        return
+    if resp.status_code != 200:
+        yield f"后端返回错误 {resp.status_code}：{resp.text[:200]}"
+        return
+
+    # 解析 SSE：`data: {...}` 行，空行结束一条事件；[DONE] 表示收尾
+    for line in resp.iter_lines(decode_unicode=True):
+        if not line or not line.startswith("data:"):
+            continue
+        payload = line[len("data:"):].strip()
+        if payload == "[DONE]":
+            break
+        try:
+            delta = json.loads(payload).get("delta", "")
+        except json.JSONDecodeError:
+            continue
+        if delta:
+            yield delta
 
 
 # 页面标题
@@ -139,41 +185,19 @@ if query:
         st.chat_message("user").write(query)
         st.session_state["messages"].append({"role": "user", "content": query})
 
-        # 调用后端 Agent（带认证 header + session_id）
-        expired = False
-        with st.spinner("智能投研助手思考中..."):
+        # 流式调用后端（SSE，打字机效果）
+        with st.chat_message("assistant"):
             try:
-                resp = requests.post(
-                    f"{BACKEND_URL}/api/chat",
-                    json={"query": query, "session_id": st.session_state["session_id"]},
-                    headers=_headers(),
-                    timeout=60,
-                )
-                if resp.status_code == 401:
-                    # token 失效：先标记，到 try 外面再清理+rerun
-                    # （不能在这里 st.rerun——RerunException 会被下面的 except Exception 吞掉）
-                    expired = True
-                elif resp.status_code != 200:
-                    # 非 401 错误码：展示后端原始信息，避免 resp.json() 取 answer 时 KeyError
-                    answer = f"后端返回错误 {resp.status_code}：{resp.text[:200]}"
-                else:
-                    answer = resp.json()["answer"]
+                answer = st.write_stream(_stream_chat(query, st.session_state["session_id"]))
             except Exception as e:
-                # 后端未启动时给出友好提示
                 answer = (
                     f"调用后端失败：{e}\n\n"
                     f"请确认 FastAPI 已启动：`uvicorn app.main:app --reload`"
                 )
+                st.write(answer)
 
-        if expired:
-            # 修复 401 死循环：清掉失效 token 回到登录页，
-            # 否则每次请求都带着同一个坏 token，无限 401
-            st.session_state.pop("token", None)
-            st.session_state.pop("session_id", None)
-            st.session_state["messages"] = []
-            st.warning("登录已过期，请重新登录")
+        # 流式过程中若 401（token 过期），生成器已清掉 token，这里直接回登录页
+        if "token" not in st.session_state:
             st.rerun()
 
-        # 显示助手回答
-        st.chat_message("assistant").write(answer)
         st.session_state["messages"].append({"role": "assistant", "content": answer})

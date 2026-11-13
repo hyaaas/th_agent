@@ -10,6 +10,7 @@ FastAPI 路由，对外暴露 Agent 的 HTTP 接口。
 - DELETE /api/session 结束会话（挂后台任务：全量提炼该会话的长期记忆）
 - POST /api/upload   批量上传知识库文档（异步摄入向量库，幂等去重）
 - POST /api/chat     非流式问答（需认证，按 user_id + session_id 做会话级隔离）
+- POST /api/chat/stream 流式问答（SSE，打字机效果）
 - GET  /api/trace    查看可观测状态
 - GET  /api/memory   查看记忆（需认证，按 user_id 隔离长期记忆、session 隔离短期记忆）
 
@@ -19,10 +20,12 @@ FastAPI 路由，对外暴露 Agent 的 HTTP 接口。
 - thread_id = f"{user_id}:{session_id}"，同一用户不同会话各自累积历史
 - 前端不直接伪造这两个标识，chat 时会校验 session_id 归属，防止串号越权
 """
+import json
 import shutil
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from app.agent.react_agent import agent
@@ -211,6 +214,33 @@ def chat(request: ChatRequest, user_id: str = Depends(get_current_user)):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="会话不存在")
     answer = agent.execute(request.query, user_id=user_id, session_id=request.session_id)
     return ChatResponse(answer=answer)
+
+
+@router.post("/chat/stream")
+def chat_stream(request: ChatRequest, user_id: str = Depends(get_current_user)):
+    """
+    流式问答接口（SSE）。
+
+    与 /api/chat 的区别：返回 text/event-stream，逐段推回答文本，
+    前端打字机效果。每条事件格式：`data: {"delta": "..."}`，
+    结束发 `data: [DONE]` 供前端判断收尾。
+
+    Args:
+        request: 聊天请求（含 query 和 session_id）
+        user_id: 用户标识（由 get_current_user 从 JWT 解析）
+
+    Returns:
+        StreamingResponse: SSE 流
+    """
+    if not session_store.exists(user_id, request.session_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="会话不存在")
+
+    def event_gen():
+        for delta in agent.execute_stream(request.query, user_id=user_id, session_id=request.session_id):
+            yield f"data: {json.dumps({'delta': delta}, ensure_ascii=False)}\n\n"
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
 
 
 @router.get("/trace")

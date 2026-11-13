@@ -42,6 +42,7 @@ from typing import Optional
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import SummarizationMiddleware
+from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
 from app.core.config import config
@@ -385,7 +386,7 @@ class ThAgent:
 
     def execute_stream(self, query: str, user_id: str = "default", session_id: str = "default"):
         """
-        流式执行，逐段返回（适合前端打字机效果）。
+        流式执行，逐 token 返回模型生成内容（前端打字机效果）。
 
         同样按 thread_id=user_id:session_id 做会话级短期记忆隔离。
 
@@ -395,7 +396,7 @@ class ThAgent:
             session_id: 会话标识（短期记忆隔离维度）
 
         Yields:
-            str: 回答内容片段
+            str: 模型生成的回答增量（不含工具原始输出）
         """
         # 组合会话线程标识（与 execute 一致）
         thread_id = f"{user_id}:{session_id}"
@@ -406,22 +407,22 @@ class ThAgent:
             yield INJECTION_BLOCK_REPLY
             return
 
-        full_messages = None
-        # stream_mode="values"：每次状态更新时返回完整状态
+        # stream_mode="messages"：逐 token 增量返回模型生成内容。
+        # 对比旧版 "values"（返回每步完整状态）——那会把工具节点的 ToolMessage
+        # 原始输出也 yield 给用户。messages 模式只推模型 token，但仍需过滤
+        # 掉带 tool_calls 的 AIMessage（那是"决定调工具"，内容为空、不是给人看的话）。
         for chunk in self.agent.stream(
             {"messages": [{"role": "user", "content": query}]},
-            stream_mode="values",
+            stream_mode="messages",
             context={"report": False, "user_id": user_id},                           # 运行时上下文
             config={"configurable": {"thread_id": thread_id}},   # thread_id 累积短期记忆
         ):
-            full_messages = chunk["messages"]  # 记录最新的完整消息（流结束时是最终态）
-            latest = chunk["messages"][-1]
-            if latest.content:
-                yield latest.content.strip() + "\n"
-
-        # 流结束后不做长期记忆提炼（现行方案：会话结束时全量提炼，见 execute 内注释）
-        # if full_messages:
-        #     self._extract_long_term_memory(full_messages[prev_count:], user_id)
+            # messages 模式产出 (message_chunk, metadata) 元组，取第一个元素
+            msg = chunk[0] if isinstance(chunk, tuple) else chunk
+            if isinstance(msg, AIMessage) and not msg.tool_calls:
+                delta = msg.content if isinstance(msg.content, str) else ""
+                if delta:
+                    yield delta
 
 
 # 全局 Agent 实例（供 API 层和前端使用）
