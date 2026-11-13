@@ -41,9 +41,17 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 from langchain.agents import create_agent
-from langchain.agents.middleware import SummarizationMiddleware
+from langchain.agents.middleware import (
+    ModelCallLimitMiddleware,
+    ModelFallbackMiddleware,
+    ModelRetryMiddleware,
+    SummarizationMiddleware,
+    ToolCallLimitMiddleware,
+    ToolRetryMiddleware,
+)
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
+from openai import APIConnectionError, APITimeoutError, RateLimitError
 
 from app.core.config import config
 from app.core.llm_client import chat_model
@@ -115,7 +123,15 @@ class ThAgent:
             ],
             middleware=[
                 monitor_tool,             # 工具监控 + 权限校验 + 场景标记
+                ToolRetryMiddleware(max_retries=2, on_failure="continue"),  # 工具失败重试（只读工具，安全）
                 log_before_model,         # 模型调用前日志
+                ModelRetryMiddleware(     # 模型失败重试（只重试网络/超时/限流，不重试 4xx）
+                    max_retries=3,
+                    retry_on=(APIConnectionError, APITimeoutError, RateLimitError),
+                    on_failure="continue",
+                ),
+                # 模型切换：自己项目暂无第二家模型，回退同一模型占位（配第二个 key 后替换）
+                ModelFallbackMiddleware(chat_model),
                 report_prompt_switch,     # 动态切换提示词
                 # 上下文治理：超 token 阈值自动摘要压缩旧消息（替代滑窗丢弃）
                 SummarizationMiddleware(
@@ -124,6 +140,8 @@ class ThAgent:
                     keep=("messages", 20),      # 摘要后保留最近 20 条不摘要
                     summary_prompt=SUMMARY_PROMPT,
                 ),
+                ToolCallLimitMiddleware(run_limit=10, exit_behavior="continue"),  # 防死循环：单轮工具调用上限
+                ModelCallLimitMiddleware(run_limit=20, exit_behavior="end"),      # 防死循环：单轮模型调用上限
             ],
             checkpointer=self.checkpointer,  # 短期记忆：按 thread_id 累积消息
         )
