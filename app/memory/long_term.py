@@ -3,7 +3,7 @@
 ============
 长期记忆 = 跨会话的用户画像/偏好，存持久化向量库（Chroma）。
 
-【存储】通过 memory_store.py 的工厂创建，按 user_id 隔离：
+【存储】用 ChromaMemoryStore（Chroma 向量库），按 user_id 隔离：
 - 每条记忆 = content(fact) + metadata(user_id / type / created_at)
 - 检索时按 user_id 过滤，防止 A 用户偏好被 B 用户召回
 
@@ -26,7 +26,7 @@ from app.core.config import config
 from app.core.llm_client import chat_model
 from app.prompt.templates import build_extract_memory_prompt
 from app.observability.tracer import logger
-from app.memory.memory_store import create_memory_store
+from app.memory.memory_store import ChromaMemoryStore
 
 # 去重判断的距离阈值：距离小于它，视为"已存在相似记忆"，不再重复写入
 # 说明：Mock 模式下完全相同距离=0、不同距离=1，此阈值只能识别"完全相同"；
@@ -55,8 +55,7 @@ class LongTermMemory:
     """
 
     def __init__(self):
-        # 通过工厂创建存储（Chroma 或 Mock），统一接口
-        self._store = create_memory_store()
+        self.store = ChromaMemoryStore()
 
     # ==================== 写路径：提炼写入 ====================
 
@@ -67,7 +66,7 @@ class LongTermMemory:
         流程：先检索该用户"最相似的已有记忆"，距离小于阈值说明已存在（重复），
         跳过不写；否则作为新记忆写入持久化库。
 
-        【注意】self._store.add 是【存储层】的原始写库方法
+        【注意】self.store.add 是【存储层】的原始写库方法
         （Mock 内存 append / Chroma add_texts），与本类的 add 不是同一个方法，
         这里不存在循环调用。
 
@@ -80,14 +79,14 @@ class LongTermMemory:
             bool: True 表示写入了一条新记忆，False 表示重复被跳过
         """
         # 去重判断：检索该用户最相似的已有记忆
-        scored = self._store.search_with_score(fact, user_id, k=1)
+        scored = self.store.search_with_score(fact, user_id, k=1)
         if scored:
             _, distance = scored[0]
             # 距离小于阈值 → 已存在相似记忆，去重跳过（不重复写）
             if distance < SIMILARITY_THRESHOLD:
                 return False
         # 全新记忆：调用【存储层】真正写入持久化库
-        self._store.add(fact, user_id, fact_type)
+        self.store.add(fact, user_id, fact_type)
         return True
 
     def extract_from_history(self, messages_text: str, user_id: str = "default") -> List[Dict]:
@@ -136,10 +135,6 @@ class LongTermMemory:
 
     # ==================== 读路径：检索注入 ====================
 
-    def get_all(self, user_id: str = "default") -> List[Dict]:
-        """获取某用户全部长期记忆（供 /api/memory 展示）"""
-        return self._store.get_all(user_id)
-
     def build_memory_context(self, query: str, user_id: str = "default", top_k: int = 3) -> str:
         """
         构建"记忆注入文本"（读路径：检索注入）。
@@ -155,7 +150,7 @@ class LongTermMemory:
         Returns:
             str: 记忆注入文本（无相关记忆时返回空串）
         """
-        memories = self._store.search(query, user_id, k=top_k)
+        memories = self.store.search(query, user_id, k=top_k)
         if not memories:
             return ""
         return "已知用户信息：\n" + "\n".join(m["fact"] for m in memories)

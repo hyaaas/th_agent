@@ -323,5 +323,5 @@ def memory(user_id: str = Depends(get_current_user), session_id: str = "default"
         "user_id": user_id,
         "session_id": session_id,
         "short_term": short_term,
-        "long_term": long_term_memory.get_all(user_id),
+        "long_term": long_term_memory.store.get_all(user_id),
     }

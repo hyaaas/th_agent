@@ -124,6 +124,5 @@ class ChromaMemoryStore:
             return []
 
 
-def create_memory_store():
-        return ChromaMemoryStore()
+
 

@@ -10,8 +10,7 @@ Agent 主类
 
 【长期记忆提炼时机】不在每轮对话后提炼（每条消息省 1 次提炼 LLM 调用），
 改为"会话结束"时由 API 层 DELETE /api/session 挂 FastAPI BackgroundTasks
-对该会话全量历史提炼一次（见 extract_session_memory）；
-"每轮 / 每 N 轮"的备选方案见 execute 内注释。
+对该会话全量历史提炼一次（见 extract_session_memory）。
 
 【短期记忆】用 LangGraph 的 checkpointer（InMemorySaver）实现：
 - checkpointer 按 thread_id 自动累积每次会话的 messages，多轮历史自动进 prompt
@@ -230,27 +229,6 @@ class ThAgent:
         # 只保留最近 max_turns 轮（约 2*max_turns 条）
         return "\n".join(lines[-2 * max_turns:])
 
-    def _count_history(self, thread_id: str) -> int:
-        """
-        取 checkpointer 里该会话当前累积的消息数。
-
-        用途：在 invoke 前记录消息数，invoke 后用 result["messages"][prev_count:]
-        切出"本轮新增"的消息，避免长期记忆提炼时把整个累积历史都重新提炼一遍
-        （token 成本会随轮数膨胀，注入的记忆文本还会被反复再提炼）。
-
-        Args:
-            thread_id: 会话线程标识（对应 checkpointer 的 thread_id）
-
-        Returns:
-            int: 当前累积消息数（读取失败返回 0）
-        """
-        try:
-            snapshot = self.agent.get_state({"configurable": {"thread_id": thread_id}})
-            return len(snapshot.values.get("messages", []))
-        except Exception:
-            # 读取失败（如 thread 不存在）时按 0 处理
-            return 0
-
     def _calc_total_tokens(self, messages) -> int:
         """
         累加所有 AIMessage 的 usage_metadata，得到整个 Agent run 的真实 token 用量。
@@ -270,31 +248,6 @@ class ThAgent:
             if um:
                 total += um.get("total_tokens", 0)
         return total
-
-    def _extract_long_term_memory(self, messages, user_id: str) -> None:
-        """
-        ⑥ 长期记忆提炼（写路径，异步 fire-and-forget）。
-
-        从本次会话累积的消息中，调用 LLM 提炼"值得长期记住的用户信息"，
-        写入持久化库（Chroma），让长期记忆自动生长，并归属到 user_id。
-
-        【异步化】提炼要调 LLM（毫秒~秒级），若同步执行会拖慢 execute 返回。
-        因此这里只在主线程做"拼接文本"这种廉价操作，把真正调 LLM 的提炼
-        提交到后台线程池异步执行，不阻塞主流程（fire-and-forget）。
-        线程安全：传入后台线程的是拼接后的纯字符串（不可变），不跨线程共享
-        消息对象；executor 单线程串行，避免并发打爆 LLM。
-
-        Args:
-            messages: 本次会话累积的消息列表（BaseMessage 对象）
-            user_id: 用户标识（记忆归属）
-        """
-        # 主线程只拼文本（廉价），跳过空消息（多模态 content 用 _to_text 归一成 str）
-        lines = [l for l in (_to_text(m.content) for m in messages) if l]
-        if not lines:
-            return
-        text = "\n".join(lines)
-        # 异步提交：真正调 LLM 的提炼放到后台线程，不阻塞主流程返回
-        _memory_executor.submit(long_term_memory.extract_from_history, text, user_id)
 
     def _preprocess(self, query: str, thread_id: str) -> Optional[str]:
         """
@@ -362,13 +315,19 @@ class ThAgent:
         if not messages:
             return
         logger.info(f"[long term memory] 会话结束，开始全量提炼（{len(messages)} 条消息）")
-        self._extract_long_term_memory(messages, user_id)
+
+        # 主线程只拼文本（廉价），把真正调 LLM 的提炼提交到后台线程，不阻塞主流程
+        lines = [line for line in (_to_text(m.content) for m in messages) if line]
+        if not lines:
+            return
+        text = "\n".join(lines)
+        _memory_executor.submit(long_term_memory.extract_from_history, text, user_id)
 
     def execute(self, query: str, user_id: str = "default", session_id: str = "default") -> dict:
         """
         同步执行（非流式）。
 
-        走完整链路：预处理 → Agent 执行 → 长期记忆提炼 → 后处理。
+        走完整链路：预处理 → Agent 执行 → 后处理。
         命中人工审批时（中间件 interrupt() 暂停），返回 pending_approval 而非最终回答。
 
         Args:
@@ -389,9 +348,6 @@ class ThAgent:
         query = self._preprocess(query, thread_id)
         if query is None:
             return {"status": "done", "answer": INJECTION_BLOCK_REPLY}
-
-        # 记录本轮开始前的消息数（"只提炼本轮增量"的备选方案 A/B 会用到，现行方案不需要）
-        # prev_count = self._count_history(thread_id)
 
         # ⑤ Agent 执行（计时用于可观测）
         # 关键：只传"当前一条新消息"，checkpointer 按 thread_id 自动拼上历史
@@ -416,19 +372,6 @@ class ThAgent:
         # 可观测：记录 LLM 调用（真实 token 用量；mock 模式无 usage_metadata 时回退字符数估算）
         tokens = self._calc_total_tokens(result["messages"]) or (len(query) + len(answer))
         tracer.record_llm_call(tokens=tokens, duration_ms=duration_ms)
-
-        # ==================== 长期记忆提炼（写路径）====================
-        # 【现行方案：会话结束提炼】每轮对话不提炼，改为会话结束时由 API 层
-        # DELETE /api/session 挂 FastAPI BackgroundTasks 对该会话全量历史跑一次提炼
-        # （见 extract_session_memory）。优点：每条消息省 1 次提炼 LLM 调用，
-        # 费用按"会话"而非"消息"计，且全量上下文在手，提炼质量更高。
-        #
-        # 【备选方案A：每轮提炼】已停用——恢复时需同时取消 prev_count 赋值的注释
-        # self._extract_long_term_memory(result["messages"][prev_count:], user_id)
-        #
-        # 【备选方案B：每 N 轮提炼】长会话防止遗漏——恢复时同样需先恢复 prev_count：
-        # if prev_count >= 10 and prev_count % 10 == 0:  # 每约 5 轮（10 条消息）提炼一次
-        #     self._extract_long_term_memory(result["messages"][prev_count:], user_id)
 
         # 输出侧处理
         return {"status": "done", "answer": self._postprocess(answer)}
