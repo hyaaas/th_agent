@@ -18,8 +18,9 @@
 - 每 N 轮：固定间隔增量提炼，防止长会话遗漏
 - 流式实时：边聊边提炼（Mem0 / ChatGPT 记忆的做法）
 """
-import json
 from typing import List, Dict
+
+from pydantic import BaseModel, Field
 
 from app.core.config import config
 from app.core.llm_client import chat_model
@@ -31,6 +32,19 @@ from app.memory.memory_store import create_memory_store
 # 说明：Mock 模式下完全相同距离=0、不同距离=1，此阈值只能识别"完全相同"；
 # 真实 embedding 下，需按实际距离函数（余弦距离 0~2）调小阈值实现语义去重
 SIMILARITY_THRESHOLD = 0.1
+
+
+class MemoryFact(BaseModel):
+    """一条从对话历史中提炼出的长期记忆"""
+
+    fact: str = Field(description="值得长期记住的、关于用户的稳定信息，一句话陈述")
+    type: str = Field(default="偏好", description="记忆类型：偏好/事实/决策")
+
+
+class MemoryExtraction(BaseModel):
+    """长期记忆提炼的结构化输出（with_structured_output 用）"""
+
+    facts: list[MemoryFact] = Field(description="从对话历史中提炼出的记忆列表，没有则返回空列表")
 
 
 class LongTermMemory:
@@ -96,24 +110,21 @@ class LongTermMemory:
             logger.info("[long term memory] Mock 模式，跳过提炼")
             return []
 
-        # 构造提炼提示词，调 LLM 提炼
+        # 结构化提炼：Pydantic schema 硬约束输出格式，框架自动解析+校验，
+        # 替代旧版"json.loads 容错"（模型套 markdown/前后废话/字段错都会静默丢失）
         prompt = build_extract_memory_prompt(messages_text)
-        raw = chat_model.invoke(prompt).content.strip()
-
-        # 解析 LLM 返回的 JSON 数组（模型可能返回非法格式，需容错）
+        structured_llm = chat_model.with_structured_output(MemoryExtraction)
         try:
-            facts = json.loads(raw)
-            if not isinstance(facts, list):
-                raise ValueError("返回不是数组")
-        except (json.JSONDecodeError, ValueError):
-            logger.warning(f"[long term memory] 提炼结果解析失败：{raw[:100]}")
+            result = structured_llm.invoke(prompt)
+        except Exception as e:
+            logger.warning(f"[long term memory] 结构化提炼失败：{e}")
             return []
 
         # 逐条去重合并写入，记录真正新增的记忆
         new_facts: List[Dict] = []
-        for item in facts:
-            fact = str(item.get("fact", "")).strip()
-            fact_type = item.get("type", "偏好")
+        for item in result.facts:
+            fact = item.fact.strip()
+            fact_type = item.type or "偏好"
             if not fact:
                 continue
             if self.add(fact, fact_type, user_id):

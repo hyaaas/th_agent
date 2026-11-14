@@ -113,9 +113,7 @@ def build_extract_memory_prompt(messages_text: str) -> str:
 要求：
 1. 只提炼稳定、跨会话仍有价值的信息（如用户身份、偏好、长期关注的标的、明确的决策）
 2. 不提炼临时信息（如"今天很冷"、单次问答的具体内容）
-3. 只输出一个 JSON 数组，格式：[{{"fact": "...", "type": "偏好|事实|决策"}}]，没有就输出 []
+3. 没有值得记住的信息时，返回空列表
 
 对话历史：
-{messages_text}
-
-JSON："""
+{messages_text}"""
