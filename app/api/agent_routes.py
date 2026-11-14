@@ -11,6 +11,7 @@ FastAPI 路由，对外暴露 Agent 的 HTTP 接口。
 - POST /api/upload   批量上传知识库文档（异步摄入向量库，幂等去重）
 - POST /api/chat     非流式问答（需认证，按 user_id + session_id 做会话级隔离）
 - POST /api/chat/stream 流式问答（SSE，打字机效果）
+- POST /api/chat/approve 人工审批（approve/reject 后恢复 Agent 继续执行）
 - GET  /api/trace    查看可观测状态
 - GET  /api/memory   查看记忆（需认证，按 user_id 隔离长期记忆、session 隔离短期记忆）
 
@@ -58,8 +59,17 @@ class EndSessionRequest(BaseModel):
 
 
 class ChatResponse(BaseModel):
-    """聊天响应体"""
-    answer: str  # 回答内容
+    """聊天响应体（含人工审批状态）"""
+    status: str = "done"            # "done" | "pending_approval"
+    answer: str | None = None       # status="done" 时的回答
+    interrupts: list | None = None  # status="pending_approval" 时的待审批内容
+
+
+class ApproveRequest(BaseModel):
+    """人工审批请求体"""
+    session_id: str             # 会话标识
+    decision: str               # "approve" | "reject"
+    message: str | None = None  # reject 时的拒绝理由
 
 
 @router.post("/login")
@@ -207,13 +217,44 @@ def chat(request: ChatRequest, user_id: str = Depends(get_current_user)):
         user_id: 用户标识（由 get_current_user 从 JWT 解析）
 
     Returns:
-        ChatResponse: 回答内容
+        ChatResponse: status="done" 返回回答；status="pending_approval" 表示命中人工审批
     """
     # 校验 session_id 归属：防止伪造他人会话（越权）
     if not session_store.exists(user_id, request.session_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="会话不存在")
-    answer = agent.execute(request.query, user_id=user_id, session_id=request.session_id)
-    return ChatResponse(answer=answer)
+    result = agent.execute(request.query, user_id=user_id, session_id=request.session_id)
+    return ChatResponse(**result)
+
+
+@router.post("/chat/approve", response_model=ChatResponse)
+def approve(request: ApproveRequest, user_id: str = Depends(get_current_user)):
+    """
+    人工审批接口：对挂起的工具调用做 approve / reject，然后恢复 Agent 继续执行。
+
+    approve → 工具照常执行，Agent 继续（如生成正式报告）
+    reject  → 不执行工具，把拒绝理由喂回模型，由模型向用户解释
+
+    Args:
+        request: 审批请求（含 session_id 和 decision）
+        user_id: 用户标识（由 get_current_user 从 JWT 解析）
+
+    Returns:
+        ChatResponse: 恢复执行后的结果
+    """
+    if not session_store.exists(user_id, request.session_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="会话不存在")
+    if request.decision not in ("approve", "reject"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="decision 只能是 approve 或 reject",
+        )
+
+    decision = {"type": request.decision}
+    if request.decision == "reject":
+        decision["message"] = request.message or "该操作已被人工拒绝"
+
+    result = agent.resume(user_id, request.session_id, decisions=[decision])
+    return ChatResponse(**result)
 
 
 @router.post("/chat/stream")

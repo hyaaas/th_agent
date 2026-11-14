@@ -60,6 +60,7 @@ def create_chat_model():
         base_url=config.DEEPSEEK_BASE_URL,  # 接口地址：https://api.deepseek.com
         api_key=config.DEEPSEEK_API_KEY,    # API Key
         temperature=0.7,                    # 温度：0.7 兼顾准确性与多样性
+        timeout=60,                         # 显式超时：避免请求卡住吃 openai 默认 600s
     )
 
 

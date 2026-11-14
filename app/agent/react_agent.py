@@ -42,6 +42,7 @@ from typing import Optional
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
+    HumanInTheLoopMiddleware,
     ModelCallLimitMiddleware,
     ModelFallbackMiddleware,
     ModelRetryMiddleware,
@@ -51,6 +52,7 @@ from langchain.agents.middleware import (
 )
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 from openai import APIConnectionError, APITimeoutError, RateLimitError
 
 from app.core.config import config
@@ -93,6 +95,21 @@ def _needs_rewrite(query: str) -> bool:
     return bool(REWRITE_TRIGGERS.search(query))
 
 
+def _to_text(content) -> str:
+    """
+    把消息 content 归一成 str。
+
+    纯文本模型 content 恒为 str；多模态模型可能是 list（如
+    [{"type": "text", "text": "..."}]），此时取其中 text 段拼接，
+    避免下游 re.sub / join 对 list 崩溃。
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(p.get("text", "") for p in content if isinstance(p, dict))
+    return ""
+
+
 class ThAgent:
     """天弘智能投研 Agent（单 Agent，串联所有组件）"""
 
@@ -133,6 +150,10 @@ class ThAgent:
                 # 模型切换：自己项目暂无第二家模型，回退同一模型占位（配第二个 key 后替换）
                 ModelFallbackMiddleware(chat_model),
                 report_prompt_switch,     # 动态切换提示词
+                # 人工审批：生成正式报告等关键操作，需人工 approve/reject 后才继续
+                HumanInTheLoopMiddleware(
+                    interrupt_on={"generate_abnormal_report_data": True},
+                ),
                 # 上下文治理：超 token 阈值自动摘要压缩旧消息（替代滑窗丢弃）
                 SummarizationMiddleware(
                     model=chat_model,
@@ -267,8 +288,8 @@ class ThAgent:
             messages: 本次会话累积的消息列表（BaseMessage 对象）
             user_id: 用户标识（记忆归属）
         """
-        # 主线程只拼文本（廉价），跳过空消息
-        lines = [m.content for m in messages if getattr(m, "content", "")]
+        # 主线程只拼文本（廉价），跳过空消息（多模态 content 用 _to_text 归一成 str）
+        lines = [l for l in (_to_text(m.content) for m in messages) if l]
         if not lines:
             return
         text = "\n".join(lines)
@@ -343,11 +364,12 @@ class ThAgent:
         logger.info(f"[long term memory] 会话结束，开始全量提炼（{len(messages)} 条消息）")
         self._extract_long_term_memory(messages, user_id)
 
-    def execute(self, query: str, user_id: str = "default", session_id: str = "default") -> str:
+    def execute(self, query: str, user_id: str = "default", session_id: str = "default") -> dict:
         """
-        同步执行，返回最终回答（非流式）。
+        同步执行（非流式）。
 
         走完整链路：预处理 → Agent 执行 → 长期记忆提炼 → 后处理。
+        命中人工审批时（中间件 interrupt() 暂停），返回 pending_approval 而非最终回答。
 
         Args:
             query: 用户问题
@@ -355,7 +377,9 @@ class ThAgent:
             session_id: 会话标识（短期记忆隔离维度，thread_id = user_id:session_id）
 
         Returns:
-            str: Agent 的最终回答
+            dict: 两种形态
+                {"status": "done", "answer": str}                      正常完成
+                {"status": "pending_approval", "interrupts": [...]}    命中人工审批，已暂停
         """
         # 组合会话线程标识：user_id + session_id，实现"会话级"短期记忆隔离
         # （同一用户不同会话各自累积历史，新会话从头开始）
@@ -364,7 +388,7 @@ class ThAgent:
         # 输入侧预处理（检测到注入攻击时短路返回：不进模型、不写入会话历史）
         query = self._preprocess(query, thread_id)
         if query is None:
-            return INJECTION_BLOCK_REPLY
+            return {"status": "done", "answer": INJECTION_BLOCK_REPLY}
 
         # 记录本轮开始前的消息数（"只提炼本轮增量"的备选方案 A/B 会用到，现行方案不需要）
         # prev_count = self._count_history(thread_id)
@@ -379,8 +403,15 @@ class ThAgent:
         )
         duration_ms = (time.time() - start) * 1000
 
+        # 人工审批：中间件 interrupt() 暂停了图，invoke 返回带 __interrupt__ 的状态。
+        # 此时 messages 最后一条是"要调工具的决策"（不是最终回答），不能当回答返回。
+        if "__interrupt__" in result:
+            interrupts = [i.value for i in result["__interrupt__"]]
+            logger.info("[hitl] Agent 命中人工审批，暂停待决策")
+            return {"status": "pending_approval", "interrupts": interrupts}
+
         # 取最后一条消息作为最终回答
-        answer = result["messages"][-1].content
+        answer = _to_text(result["messages"][-1].content)
 
         # 可观测：记录 LLM 调用（真实 token 用量；mock 模式无 usage_metadata 时回退字符数估算）
         tokens = self._calc_total_tokens(result["messages"]) or (len(query) + len(answer))
@@ -400,7 +431,41 @@ class ThAgent:
         #     self._extract_long_term_memory(result["messages"][prev_count:], user_id)
 
         # 输出侧处理
-        return self._postprocess(answer)
+        return {"status": "done", "answer": self._postprocess(answer)}
+
+    def resume(self, user_id: str, session_id: str, decisions: list) -> dict:
+        """
+        人工审批后恢复执行（续跑被 interrupt() 暂停的 Agent）。
+
+        用 Command(resume=...) 把审批结果传回给 HumanInTheLoopMiddleware 的
+        interrupt()，中间件据此路由：approve 继续执行工具、reject 注入拒绝理由
+        让模型向用户解释。恢复需带同一个 thread_id（checkpointer 里存着暂停态）。
+
+        Args:
+            user_id: 用户标识
+            session_id: 会话标识
+            decisions: 审批结果列表，形如 [{"type": "approve"}] 或
+                       [{"type": "reject", "message": "..."}]
+
+        Returns:
+            dict: 同 execute 的返回（done / 可能再次 pending_approval）
+        """
+        thread_id = f"{user_id}:{session_id}"
+
+        result = self.agent.invoke(
+            Command(resume={"decisions": decisions}),
+            context={"report": False, "user_id": user_id},
+            config={"configurable": {"thread_id": thread_id}},
+        )
+
+        # 理论上一次审批就够，但保留防御：若又命中其它待审批工具，再次返回 pending
+        if "__interrupt__" in result:
+            interrupts = [i.value for i in result["__interrupt__"]]
+            logger.info("[hitl] 恢复后再次命中人工审批，继续等待决策")
+            return {"status": "pending_approval", "interrupts": interrupts}
+
+        answer = _to_text(result["messages"][-1].content)
+        return {"status": "done", "answer": self._postprocess(answer)}
 
     def execute_stream(self, query: str, user_id: str = "default", session_id: str = "default"):
         """

@@ -9,9 +9,11 @@ FastAPI 应用入口
 2. PyCharm 直接运行本文件（右键 Run 或点小三角）：
        依赖下方的 __main__ 代码块
 """
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 from app.api.agent_routes import router
+from app.observability.tracer import logger
 
 # 创建 FastAPI 应用
 app = FastAPI(
@@ -22,6 +24,19 @@ app = FastAPI(
 
 # 注册 Agent 路由
 app.include_router(router)
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    """
+    全局异常兜底：完整 traceback 只进服务端日志，前端只拿到友好 JSON，
+    不泄漏内部错误细节。HTTPException 走它自己的默认处理器，不受影响。
+    """
+    logger.exception(f"未处理异常 {request.method} {request.url.path}: {exc}")
+    return JSONResponse(
+        status_code=500,
+        content={"status": "error", "detail": "服务器内部错误，请稍后重试"},
+    )
 
 
 @app.get("/")
