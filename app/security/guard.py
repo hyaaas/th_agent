@@ -19,9 +19,10 @@ Prompt 注入防护（企业级多层防御）
 在消息结构上隔离，模型天然区分，这是比任何检测都根本的防御。
 """
 import re
-from typing import List
+from typing import List, Dict
 
 from app.core.config import config
+from app.observability.tracer import logger
 
 
 # ==================== 第一层：规则预筛 ====================
@@ -163,6 +164,42 @@ def detect_output_leak(text: str) -> bool:
         if re.search(pattern, text):
             return True
     return False
+
+
+# ==================== 间接注入防护（RAG 投毒） ====================
+# 可信来源白名单：命中的 source 视为可信；其余标记为"未验证来源"。
+# 注意：间接注入的载体是【检索到的文档】，不是用户输入——检测用户输入防不住它，
+# 所以文档进 prompt 前要单独清洗（本模块的 sanitize_rag_docs）。
+TRUSTED_SOURCES = {"券商研报", "行业报告"}
+
+
+def sanitize_rag_docs(docs: List[Dict]) -> List[Dict]:
+    """
+    对 RAG 检索到的文档做间接注入防护（RAG 投毒防御）。
+
+    文档进 prompt 前在这里清洗两层：
+    - 规则清洗：命中高危注入特征（HIGH_RISK_PATTERNS）的文档整体丢弃
+    - 来源分级：不在可信来源白名单里的文档，标记 metadata["unverified"]=True
+
+    Args:
+        docs: 检索到的文档列表（每条含 content + metadata）
+
+    Returns:
+        List[Dict]: 清洗后的文档（可疑文档被剔除，低可信文档被标记）
+    """
+    cleaned = []
+    for d in docs:
+        content = d.get("content", "")
+        # 规则清洗：命中高危注入特征 → 整体丢弃
+        if detect_rule_based(content):
+            logger.warning(f"[security] 丢弃疑似注入的检索文档：{content[:50]}...")
+            continue
+        # 来源分级：不在白名单 → 标记未验证
+        source = d.get("metadata", {}).get("source", "")
+        if source not in TRUSTED_SOURCES:
+            d = {**d, "metadata": {**d.get("metadata", {}), "unverified": True}}
+        cleaned.append(d)
+    return cleaned
 
 
 # 注入拦截话术：命中注入时短路返回给用户（不进模型、不写入会话历史）
