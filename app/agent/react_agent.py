@@ -143,7 +143,7 @@ class ThAgent:
                 ToolRetryMiddleware(max_retries=2, on_failure="continue"),  # 工具失败重试（只读工具，安全）
                 log_before_model,         # 模型调用前日志
                 ModelRetryMiddleware(     # 模型失败重试（只重试网络/超时/限流，不重试 4xx）
-                    max_retries=3,
+                    max_retries=2,
                     retry_on=(APIConnectionError, APITimeoutError, RateLimitError),
                     on_failure="continue",
                 ),
