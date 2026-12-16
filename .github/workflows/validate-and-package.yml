@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - agent-context-refactor-build
+  pull_request:
+    branches:
+      - master
   workflow_dispatch:
 
 permissions:

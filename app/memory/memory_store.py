@@ -237,8 +237,10 @@ class ChromaMemoryStoreAdapter:
         self._store = store
 
     def add(self, fact: str, user_id: str, fact_type: str = "fact", memory_key: str | None = None, **kwargs):
-        import uuid
-        memory_id = kwargs.get("memory_id") or str(uuid.uuid4())
+        memory_key = memory_key or fact
+        memory_id = kwargs.get("memory_id") or hashlib.sha256(
+            f"{user_id}:{memory_key}".encode("utf-8")
+        ).hexdigest()
         self._store.add_texts(
             texts=[fact],
             ids=[memory_id],
@@ -275,14 +277,17 @@ class ChromaMemoryStoreAdapter:
         ]
 
     def delete(self, memory_id: str, user_id: str):
-        self._store.delete(ids=[memory_id], where={"user_id": user_id})
+        current = next((item for item in self.get_all(user_id) if item.get("id") == memory_id), None)
+        if current is None:
+            return False
+        self._store.delete(ids=[memory_id])
         return True
 
     def update(self, memory_id: str, user_id: str, **changes):
         current = next((x for x in self.get_all(user_id) if x.get("id") == memory_id), None)
         if not current:
             return False
-        self._store.delete(ids=[memory_id], where={"user_id": user_id})
+        self._store.delete(ids=[memory_id])
         self.add(
             changes.get("value", current["value"]), user_id,
             changes.get("memory_type", current["type"]),
