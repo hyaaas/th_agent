@@ -1,0 +1,42 @@
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local data and generated files
+data/*.sqlite
+data/*.sqlite3
+data/*.db
+chroma_db/
+uploads/
+logs/
+*.log
+
+# IDE and assistant-specific workspace metadata
+.idea/
+.vscode/
+.workbuddy/
+
+# Build artifacts
+dist/
+build/
+*.egg-info/
+
+# SQLite sidecar files
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.db-wal
+*.db-shm

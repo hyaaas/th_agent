@@ -27,6 +27,18 @@ from app.core.config import config
 from app.core.embedding import embed_model
 
 
+def _mock_terms(text: str) -> set[str]:
+    import re
+    normalized = text.lower()
+    segments = re.findall(r"[\u4e00-\u9fff]+", normalized)
+    cjk = {
+        segment[index:index + 2]
+        for segment in segments
+        for index in range(max(0, len(segment) - 1))
+    }
+    return cjk | set(re.findall(r"[a-z0-9_]{2,}", normalized))
+
+
 class MockVectorStore:
     """
     模拟向量库（内存假数据）。

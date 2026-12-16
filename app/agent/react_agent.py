@@ -37,6 +37,10 @@ session_id 由后端生成并校验（见 app/core/session_store.py），
 import asyncio
 import re
 import time
+import atexit
+import inspect
+from functools import wraps
+from threading import Lock, RLock
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
@@ -88,6 +92,29 @@ REWRITE_TRIGGERS = re.compile(
 REWRITE_MIN_LEN = 10  # 过短残句（如"那现在呢？"）大概率依赖上文，需要补全
 
 
+def _serialize_by_thread(fn):
+    """Serialize operations sharing one LangGraph thread_id."""
+    signature = inspect.signature(fn)
+    if inspect.isgeneratorfunction(fn):
+        @wraps(fn)
+        def generator_wrapper(self, *args, **kwargs):
+            bound = signature.bind(self, *args, **kwargs)
+            thread_id = f"{bound.arguments.get('user_id', 'default')}:{bound.arguments.get('session_id', 'default')}"
+            def iterate():
+                with self._get_thread_lock(thread_id):
+                    yield from fn(self, *args, **kwargs)
+            return iterate()
+        return generator_wrapper
+
+    @wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        bound = signature.bind(self, *args, **kwargs)
+        thread_id = f"{bound.arguments.get('user_id', 'default')}:{bound.arguments.get('session_id', 'default')}"
+        with self._get_thread_lock(thread_id):
+            return fn(self, *args, **kwargs)
+    return wrapper
+
+
 def _needs_rewrite(query: str) -> bool:
     """判断是否需要查询重写：含指代词/续聊词，或过短。"""
     if len(query) < REWRITE_MIN_LEN:
@@ -127,7 +154,11 @@ class ThAgent:
         """
         # 短期记忆：InMemorySaver（内存版 checkpointer，进程重启即丢）
         # 生产环境换成 SqliteSaver / RedisSaver / PostgresSaver 即可持久化（只改这一行）
-        self.checkpointer = InMemorySaver()
+        self._thread_locks: dict[str, RLock] = {}
+        self._thread_locks_guard = Lock()
+        self._checkpointer_cm = None
+        self.checkpointer = self._build_checkpointer()
+        atexit.register(self.close)
 
         # 加载 MCP 搜索引擎工具（远程 http 方式，如百度搜索）
         mcp_tools = []
@@ -168,8 +199,8 @@ class ThAgent:
                 # 上下文治理：超 token 阈值自动摘要压缩旧消息（替代滑窗丢弃）
                 SummarizationMiddleware(
                     model=chat_model,
-                    trigger=("tokens", 4000),   # 累计超 4000 token 触发摘要
-                    keep=("messages", 20),      # 摘要后保留最近 20 条不摘要
+                    trigger=("tokens", config.SUMMARY_TRIGGER_TOKENS),
+                    keep=("messages", config.SUMMARY_KEEP_MESSAGES),
                     summary_prompt=SUMMARY_PROMPT,
                 ),
                 ToolCallLimitMiddleware(run_limit=10, exit_behavior="continue"),  # 防死循环：单轮工具调用上限
@@ -177,6 +208,49 @@ class ThAgent:
             ],
             checkpointer=self.checkpointer,  # 短期记忆：按 thread_id 累积消息
         )
+
+    def _build_checkpointer(self):
+        """Create a persistent checkpointer according to configuration."""
+        backend = config.CHECKPOINTER_BACKEND
+        if backend == "inmemory":
+            logger.warning("[checkpoint] InMemorySaver is enabled; state is lost on restart")
+            return InMemorySaver()
+        if backend == "sqlite":
+            try:
+                from langgraph.checkpoint.sqlite import SqliteSaver
+            except ImportError as exc:
+                raise RuntimeError("Install langgraph-checkpoint-sqlite for SQLite persistence") from exc
+            config.SQLITE_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+            self._checkpointer_cm = SqliteSaver.from_conn_string(str(config.SQLITE_DB_PATH))
+        elif backend == "postgres":
+            if not config.DATABASE_URL:
+                raise ValueError("DATABASE_URL is required for PostgreSQL checkpointer")
+            try:
+                from langgraph.checkpoint.postgres import PostgresSaver
+            except ImportError as exc:
+                raise RuntimeError("Install langgraph-checkpoint-postgres for PostgreSQL persistence") from exc
+            self._checkpointer_cm = PostgresSaver.from_conn_string(config.DATABASE_URL)
+        else:
+            raise ValueError(f"Unsupported checkpointer backend: {backend}")
+        saver = self._checkpointer_cm.__enter__()
+        setup = getattr(saver, "setup", None)
+        if callable(setup):
+            setup()
+        logger.info("[checkpoint] initialized backend=%s", backend)
+        return saver
+
+    def _get_thread_lock(self, thread_id: str) -> RLock:
+        with self._thread_locks_guard:
+            return self._thread_locks.setdefault(thread_id, RLock())
+
+    def close(self) -> None:
+        manager = self._checkpointer_cm
+        if manager is not None:
+            self._checkpointer_cm = None
+            try:
+                manager.__exit__(None, None, None)
+            except Exception:
+                logger.exception("[checkpoint] failed to close saver")
 
     # ==================== 私有方法：各组件接入点 ====================
 
@@ -207,9 +281,17 @@ class ThAgent:
             return query
         # 真实模式：取最近几轮历史做指代消解，再调 LLM 重写
         history = self._get_recent_history(thread_id)
+        if not history:
+            return query
         prompt = build_rewrite_prompt(query, history)
-        rewritten = chat_model.invoke(prompt).content.strip()
-        logger.info(f"[query rewrite] {query} -> {rewritten}")
+        try:
+            rewritten = _to_text(chat_model.invoke(prompt).content).strip().strip('"「」')
+        except Exception:
+            logger.exception("[query rewrite] failed; using original query")
+            return query
+        if not rewritten:
+            return query
+        logger.info("[query rewrite] retrieval query generated; original input preserved")
         return rewritten
 
     def _get_recent_history(self, thread_id: str, max_turns: int = 3) -> str:
@@ -235,9 +317,9 @@ class ThAgent:
         lines = []
         for m in messages:
             if m.type == "human":
-                lines.append(f"用户：{m.content}")
+                lines.append(f"用户：{_to_text(m.content)}")
             elif m.type == "ai":
-                lines.append(f"助手：{m.content}")
+                lines.append(f"助手：{_to_text(m.content)}")
         # 只保留最近 max_turns 轮（约 2*max_turns 条）
         return "\n".join(lines[-2 * max_turns:])
 
@@ -261,7 +343,7 @@ class ThAgent:
                 total += um.get("total_tokens", 0)
         return total
 
-    def _preprocess(self, query: str, thread_id: str) -> Optional[str]:
+    def _preprocess(self, query: str, thread_id: str) -> Optional[tuple[str, str]]:
         """
         输入侧预处理：注入检测（命中短路）→ 脱敏 → 重写。
 
@@ -279,9 +361,9 @@ class ThAgent:
         if detect_injection(query):                        # ① 注入防护：命中直接终止
             logger.warning("[security] 检测到提示词注入，已短路拦截")
             return None
-        query = mask_sensitive(query)                     # ② 脱敏
-        query = self._rewrite_query(query, thread_id)     # ③ 查询重写（含指代消解，用会话历史）
-        return query
+        original_query = mask_sensitive(query)
+        retrieval_query = self._rewrite_query(original_query, thread_id)
+        return original_query, retrieval_query
 
     def _postprocess(self, answer: str) -> str:
         """
@@ -329,12 +411,20 @@ class ThAgent:
         logger.info(f"[long term memory] 会话结束，开始全量提炼（{len(messages)} 条消息）")
 
         # 主线程只拼文本（廉价），把真正调 LLM 的提炼提交到后台线程，不阻塞主流程
-        lines = [line for line in (_to_text(m.content) for m in messages) if line]
+        # Only explicit user utterances are eligible facts; do not learn assistant guesses or tool output.
+        lines = [
+            f"用户：{_to_text(m.content)}"
+            for m in messages
+            if getattr(m, "type", "") == "human" and _to_text(getattr(m, "content", ""))
+        ]
         if not lines:
             return
         text = "\n".join(lines)
-        _memory_executor.submit(long_term_memory.extract_from_history, text, user_id)
+        _memory_executor.submit(
+            long_term_memory.extract_from_history, text, user_id, session_id
+        )
 
+    @_serialize_by_thread
     def execute(self, query: str, user_id: str = "default", session_id: str = "default") -> dict:
         """
         同步执行（非流式）。
@@ -357,16 +447,17 @@ class ThAgent:
         thread_id = f"{user_id}:{session_id}"
 
         # 输入侧预处理（检测到注入攻击时短路返回：不进模型、不写入会话历史）
-        query = self._preprocess(query, thread_id)
-        if query is None:
+        prepared = self._preprocess(query, thread_id)
+        if prepared is None:
             return {"status": "done", "answer": INJECTION_BLOCK_REPLY}
+        original_query, retrieval_query = prepared
 
         # ⑤ Agent 执行（计时用于可观测）
         # 关键：只传"当前一条新消息"，checkpointer 按 thread_id 自动拼上历史
         start = time.time()
         result = self.agent.invoke(
-            {"messages": [{"role": "user", "content": query}]},
-            context={"report": False, "user_id": user_id},                           # 运行时上下文（中间件用）
+            {"messages": [{"role": "user", "content": original_query}]},
+            context={"report": False, "user_id": user_id, "retrieval_query": retrieval_query},
             config={"configurable": {"thread_id": thread_id}},   # thread_id 累积短期记忆
         )
         duration_ms = (time.time() - start) * 1000
@@ -388,6 +479,7 @@ class ThAgent:
         # 输出侧处理
         return {"status": "done", "answer": self._postprocess(answer)}
 
+    @_serialize_by_thread
     def resume(self, user_id: str, session_id: str, decisions: list) -> dict:
         """
         人工审批后恢复执行（续跑被 interrupt() 暂停的 Agent）。
@@ -422,6 +514,7 @@ class ThAgent:
         answer = _to_text(result["messages"][-1].content)
         return {"status": "done", "answer": self._postprocess(answer)}
 
+    @_serialize_by_thread
     def execute_stream(self, query: str, user_id: str = "default", session_id: str = "default"):
         """
         流式执行，逐 token 返回模型生成内容（前端打字机效果）。
@@ -440,19 +533,20 @@ class ThAgent:
         thread_id = f"{user_id}:{session_id}"
 
         # 输入侧预处理（检测到注入攻击时短路返回，与 execute 一致）
-        query = self._preprocess(query, thread_id)
-        if query is None:
+        prepared = self._preprocess(query, thread_id)
+        if prepared is None:
             yield INJECTION_BLOCK_REPLY
             return
+        original_query, retrieval_query = prepared
 
         # stream_mode="messages"：逐 token 增量返回模型生成内容。
         # 对比旧版 "values"（返回每步完整状态）——那会把工具节点的 ToolMessage
         # 原始输出也 yield 给用户。messages 模式只推模型 token，但仍需过滤
         # 掉带 tool_calls 的 AIMessage（那是"决定调工具"，内容为空、不是给人看的话）。
         for chunk in self.agent.stream(
-            {"messages": [{"role": "user", "content": query}]},
+            {"messages": [{"role": "user", "content": original_query}]},
             stream_mode="messages",
-            context={"report": False, "user_id": user_id},                           # 运行时上下文
+            context={"report": False, "user_id": user_id, "retrieval_query": retrieval_query},
             config={"configurable": {"thread_id": thread_id}},   # thread_id 累积短期记忆
         ):
             # messages 模式产出 (message_chunk, metadata) 元组，取第一个元素

@@ -1,78 +1,118 @@
-"""
-会话存储模块
-===========
-管理"会话"（session）的创建与列表，实现会话级隔离。
+"""基于 SQLite 的持久化会话元数据存储。"""
+from __future__ import annotations
 
-【为什么需要会话】
-如果 thread_id 直接用 user_id，同一用户的所有对话共用一条历史，
-没有"开新会话"的能力，历史只增不减。引入 session_id 后：
-thread_id = f"{user_id}:{session_id}"，每个会话独立累积历史，新会话从头开始。
-
-【会话的职责】
-- session_id 由后端生成（UUID），前端不自己编，避免伪造
-- 一个用户可有多个会话（多开窗口 / 不同话题）
-- 会话列表供前端展示"历史会话"，用户可切换、新建
-
-【存储】本项目用内存 dict 模拟（与 InMemorySaver 一致，进程重启即丢）。
-真实项目：会话元数据存数据库（session 表：session_id/user_id/title/created_at），
-checkpointer 存 messages，两者按 thread_id 关联。
-"""
+import sqlite3
 import uuid
-from datetime import datetime
-from typing import Dict, List
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 class SessionStore:
-    """会话存储（内存模拟）"""
+    """会话元数据存储；每次操作独立连接，兼容 FastAPI 线程池。"""
 
-    def __init__(self):
-        # user_id -> [{"session_id":..., "created_at":...}, ...]
-        # 真实项目：这里换成数据库查询
-        self._sessions: Dict[str, List[Dict]] = {}
+    def __init__(self, db_path: str | Path | None = None):
+        from app.core.config import config
+        self.db_path = Path(db_path or config.SESSION_DB_PATH)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._initialize()
 
-    def create(self, user_id: str) -> Dict:
-        """
-        创建一个新会话。
+    def _connect(self):
+        conn = sqlite3.connect(str(self.db_path), timeout=30)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        return conn
 
-        Args:
-            user_id: 用户标识
+    def _initialize(self) -> None:
+        with self._connect() as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS sessions (
+                    session_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    ended_at TEXT,
+                    title TEXT,
+                    status TEXT NOT NULL DEFAULT 'active'
+                )
+            """)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_user_created "
+                "ON sessions(user_id, created_at DESC)"
+            )
 
-        Returns:
-            Dict: 会话信息（含 session_id、created_at）
-        """
+    def create(self, user_id: str) -> dict[str, Any]:
+        now = _now()
         session = {
-            "session_id": str(uuid.uuid4()),  # 后端生成 UUID，前端不自己编
+            "session_id": str(uuid.uuid4()),
             "user_id": user_id,
-            "created_at": datetime.now().isoformat(),
+            "created_at": now,
+            "updated_at": now,
+            "status": "active",
         }
-        self._sessions.setdefault(user_id, []).append(session)
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO sessions(session_id,user_id,created_at,updated_at,status) "
+                "VALUES(?,?,?,?,?)",
+                (session["session_id"], user_id, now, now, "active"),
+            )
         return session
 
-    def list(self, user_id: str) -> List[Dict]:
-        """
-        列出某用户的全部会话。
-
-        Args:
-            user_id: 用户标识
-
-        Returns:
-            List[Dict]: 会话列表（按创建顺序）
-        """
-        return self._sessions.get(user_id, [])
+    def list(self, user_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT session_id,user_id,created_at,updated_at,ended_at,title,status "
+                "FROM sessions WHERE user_id=? ORDER BY created_at DESC",
+                (user_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def exists(self, user_id: str, session_id: str) -> bool:
-        """
-        校验会话是否存在（验证前端传的 session_id 合法性，防止伪造/越权）。
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM sessions WHERE user_id=? AND session_id=?",
+                (user_id, session_id),
+            ).fetchone()
+        return row is not None
 
-        Args:
-            user_id: 用户标识
-            session_id: 会话标识
+    def is_active(self, user_id: str, session_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM sessions WHERE user_id=? AND session_id=? AND status='active'",
+                (user_id, session_id),
+            ).fetchone()
+        return row is not None
 
-        Returns:
-            bool: True 表示该会话属于该用户
-        """
-        return any(s["session_id"] == session_id for s in self._sessions.get(user_id, []))
+    def mark_ended(self, user_id: str, session_id: str) -> bool:
+        now = _now()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE sessions SET status='ended', ended_at=COALESCE(ended_at,?), updated_at=? "
+                "WHERE user_id=? AND session_id=? AND status!='ended'",
+                (now, now, user_id, session_id),
+            )
+        return cursor.rowcount > 0
+
+    def update_title(self, user_id: str, session_id: str, title: str) -> bool:
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE sessions SET title=?,updated_at=? WHERE user_id=? AND session_id=?",
+                (title[:120], _now(), user_id, session_id),
+            )
+        return cursor.rowcount > 0
+
+    def delete(self, user_id: str, session_id: str) -> bool:
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "DELETE FROM sessions WHERE user_id=? AND session_id=?",
+                (user_id, session_id),
+            )
+        return cursor.rowcount > 0
 
 
-# 全局会话存储实例
 session_store = SessionStore()
