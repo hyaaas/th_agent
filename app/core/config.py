@@ -6,6 +6,8 @@ from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(PROJECT_ROOT / ".env")
+# LangGraph checkpoint deserialization defaults to a permissive allowlist unless strict mode is enabled.
+os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
 
 
 def _bool(name: str, default: str = "false") -> bool:

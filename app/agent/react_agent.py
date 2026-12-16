@@ -56,6 +56,7 @@ from langchain.agents.middleware import (
 )
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.types import Command
 from openai import APIConnectionError, APITimeoutError, RateLimitError
 
@@ -210,11 +211,12 @@ class ThAgent:
         )
 
     def _build_checkpointer(self):
-        """Create a persistent checkpointer according to configuration."""
+        """Create a persistent checkpointer with strict msgpack deserialization."""
         backend = config.CHECKPOINTER_BACKEND
+        safe_serde = JsonPlusSerializer(allowed_msgpack_modules=None)
         if backend == "inmemory":
-            logger.warning("[checkpoint] InMemorySaver is enabled; state is lost on restart")
-            return InMemorySaver()
+            logger.warning("[checkpoint] InMemorySaver enabled; state is lost on restart")
+            return InMemorySaver(serde=safe_serde)
         if backend == "sqlite":
             try:
                 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -232,11 +234,14 @@ class ThAgent:
             self._checkpointer_cm = PostgresSaver.from_conn_string(config.DATABASE_URL)
         else:
             raise ValueError(f"Unsupported checkpointer backend: {backend}")
+
         saver = self._checkpointer_cm.__enter__()
-        setup = getattr(saver, "setup", None)
-        if callable(setup):
-            setup()
-        logger.info("[checkpoint] initialized backend=%s", backend)
+        # 不依赖可能在 LangGraph 模块导入后才设置的环境变量，显式限制可反序列化类型。
+        saver.serde = safe_serde
+        # SqliteSaver 会在首次读写时自动建表；PostgresSaver 需要显式 setup。
+        if backend == "postgres":
+            saver.setup()
+        logger.info("[checkpoint] initialized backend=%s with strict serde", backend)
         return saver
 
     def _get_thread_lock(self, thread_id: str) -> RLock:

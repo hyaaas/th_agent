@@ -62,6 +62,7 @@ Token 计数属于预算估算，供应商响应中的 usage 才是实际用量�
 - `CHECKPOINTER_BACKEND=sqlite`：适合单机或单实例部署。
 - `CHECKPOINTER_BACKEND=postgres`：适合多实例部署，需设置 `DATABASE_URL`。
 - `CHECKPOINTER_BACKEND=inmemory`：仅用于测试或明确接受重启丢失数据的演示场景。
+- 检查点统一使用严格 MsgPack 反序列化白名单，降低数据库内容被篡改时的反序列化风险。SQLite 文件本身仍未加密，需保护磁盘访问权限并配置加密备份。
 
 同一会话的 Agent 操作按 `user_id:session_id` 串行化，避免并发请求竞争同一个 Checkpointer thread。
 
@@ -176,6 +177,7 @@ pytest -q
 ## 9. 安全与部署说明
 
 - 不要提交 `.env`、真实 API Key、JWT Secret、数据库文件或向量库目录。
+- Checkpointer 保存完整对话历史；默认数据库不做字段级加密，生产环境应限制文件/数据库访问，并使用受控备份和传输加密。
 - 如果曾经把真实凭证提交到公开仓库，应立即轮换对应密钥；仅从最新版本删除文件并不能清除 Git 历史中的旧内容。
 - 生产环境必须设置强随机 `JWT_SECRET`、启用真实身份认证，并建议使用 PostgreSQL Checkpointer。
 - 当前 Mock 业务数据、演示登录、Mock Reranker 不是生产业务服务；实际投研数据源和模型质量需在目标环境中验证。
