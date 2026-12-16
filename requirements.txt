@@ -21,6 +21,9 @@ langchain-community
 langchain-text-splitters
 langchain-chroma
 
+# ---------- MCP 接入（新增） ----------
+langchain-mcp-adapters
+
 # ---------- DeepSeek 调用（OpenAI 兼容接口，新增） ----------
 langchain-openai
 

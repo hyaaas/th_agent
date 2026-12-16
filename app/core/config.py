@@ -69,6 +69,21 @@ class Config:
     # 上传文档的落盘目录（绝对路径）
     UPLOAD_DIR = os.getenv("UPLOAD_DIR", str(PROJECT_ROOT / "uploads"))
 
+    # ---------- MCP 搜索引擎配置 ----------
+    # 是否启用 MCP 搜索（true 才加载，避免无 server 时启动失败）
+    ENABLE_MCP_SEARCH = os.getenv("ENABLE_MCP_SEARCH", "false").lower() in ("true", "1", "yes")
+
+    # 传输方式：http（远程托管 server，默认）或 stdio（本地子进程）
+    MCP_SEARCH_TRANSPORT = os.getenv("MCP_SEARCH_TRANSPORT", "http")
+
+    # http 方式：远程 MCP server 地址 + 鉴权头（如百度搜索 MCP）
+    MCP_SEARCH_URL = os.getenv("MCP_SEARCH_URL", "")
+    MCP_SEARCH_API_KEY = os.getenv("MCP_SEARCH_API_KEY", "")
+
+    # stdio 方式（备用）：本地子进程启动命令和参数
+    MCP_SEARCH_COMMAND = os.getenv("MCP_SEARCH_COMMAND", "npx")
+    MCP_SEARCH_ARGS = [a for a in os.getenv("MCP_SEARCH_ARGS", "").split(",") if a]
+
     # ---------- JWT 认证配置 ----------
     # 签名密钥：真实项目从密钥管理系统（如 Vault/KMS）读取，绝不能硬编码
     JWT_SECRET = os.getenv("JWT_SECRET", "change-me-in-production")

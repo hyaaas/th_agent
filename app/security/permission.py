@@ -24,6 +24,7 @@ ALLOWED_OPS: Set[str] = {"query", "search"}
 # 真实项目：查 RBAC 权限配置表，这里用 dict 预置演示
 USER_PERMISSIONS: Dict[str, Set[str]] = {
     "default": {"stock_abnormal", "fund_info", "research_docs"},   # 默认用户：全量只读
+    "demo": {"stock_abnormal", "fund_info", "research_docs"},      # 前端默认登录用户：全量只读
     "restricted-user": {"research_docs"},                          # 受限用户：仅研报
     "test-user": {"stock_abnormal", "fund_info", "research_docs"}, # 命令行测试用户：全量
 }

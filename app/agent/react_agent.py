@@ -34,6 +34,7 @@ session_id 由后端生成并校验（见 app/core/session_store.py），
 1. 投研问答：用户问股票/基金问题 → 查数据 + 检索研报 → 回答
 2. 报告生成：用户要异动报告 → 查异动数据 → 用报告模板生成正式报告
 """
+import asyncio
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -128,6 +129,16 @@ class ThAgent:
         # 生产环境换成 SqliteSaver / RedisSaver / PostgresSaver 即可持久化（只改这一行）
         self.checkpointer = InMemorySaver()
 
+        # 加载 MCP 搜索引擎工具（远程 http 方式，如百度搜索）
+        mcp_tools = []
+        if config.ENABLE_MCP_SEARCH:
+            from app.tools.mcp_tools import load_search_tools
+            try:
+                # 同步函数里用 asyncio.run 跑异步加载（模块级单例 import 时无事件循环）
+                mcp_tools = asyncio.run(load_search_tools())
+            except Exception as e:
+                logger.warning(f"[mcp] 加载搜索引擎工具失败，跳过：{e}")
+
         self.agent = create_agent(
             model=chat_model,                       # DeepSeek（可 mock）
             system_prompt=SYSTEM_PROMPT,            # 系统提示词
@@ -136,6 +147,7 @@ class ThAgent:
                 get_fund_info,
                 generate_abnormal_report_data,
                 search_knowledge,
+                *mcp_tools,                         # MCP 搜索工具（需 ENABLE_MCP_SEARCH=true）
             ],
             middleware=[
                 monitor_tool,             # 工具监控 + 权限校验 + 场景标记
