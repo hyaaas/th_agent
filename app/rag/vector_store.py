@@ -27,6 +27,18 @@ from app.core.config import config
 from app.core.embedding import embed_model
 
 
+def _mock_terms(text: str) -> set[str]:
+    import re
+    normalized = text.lower()
+    segments = re.findall(r"[\u4e00-\u9fff]+", normalized)
+    cjk = {
+        segment[index:index + 2]
+        for segment in segments
+        for index in range(max(0, len(segment) - 1))
+    }
+    return cjk | set(re.findall(r"[a-z0-9_]{2,}", normalized))
+
+
 class MockVectorStore:
     """
     模拟向量库（内存假数据）。
@@ -65,13 +77,18 @@ class MockVectorStore:
         Returns:
             List[Dict]: 文档列表（含 content + metadata）
         """
-        results = []
+        # 用轻量关键词重合模拟召回；无匹配时返回空列表，不伪造相关性。
+        query_terms = _mock_terms(query)
+        scored = []
         for doc in self._docs.values():
-            # 用股票代码或文档开头做简单匹配（真实场景是向量相似度）
-            if doc["metadata"].get("code") in query or doc["content"][:4] in query:
-                results.append(doc)
-        # 匹配不到时返回前 k 条（模拟兜底）
-        return results[:k] if results else list(self._docs.values())[:k]
+            code = str(doc["metadata"].get("code", ""))
+            score = len(query_terms & _mock_terms(doc["content"]))
+            if code and code in query:
+                score += 5
+            if score:
+                scored.append((score, doc))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [doc for _, doc in scored[:k]]
 
 
 class ChromaVectorStore:

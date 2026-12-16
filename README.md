@@ -1,117 +1,182 @@
 # 天弘智能投研 Agent
 
-基于 **LangChain 1.2 + LangGraph** 的单 Agent 项目，结合天弘基金风险中心业务，支持**报告生成**和**投研问答**两大场景。项目采用**分层架构**，涵盖 Agent 的完整组件体系，适合作为面试作品展示。
+基于 LangChain 1.2 与 LangGraph 的单 Agent 示例项目，提供投研问答、知识库检索、股票异动报告生成、MCP 搜索接入、会话记忆和人工审批流程。
 
-> 本项目复用黑马项目环境（解释器名 `langchain1.2`，Python 3.10），**数据库不真实建表**（用假数据返回，格式对齐真实返回）；**向量库支持 Chroma**，通过配置 `USE_REAL_VECTOR_STORE` 一键切换真实向量库 / 内存 Mock。
+本仓库采用分层设计，默认可在本地 Mock/SQLite 模式启动；真实模型、向量库和 PostgreSQL Checkpointer 均通过环境配置启用。
 
----
+## 1. 架构概览
 
-## 一、架构总览
-
-```
-交互层      用户输入（自然语言）
-   ↓
-查询处理层   查询重写 · 意图识别 · 路由
-   ↓
-编排层      单 Agent 循环 + LangGraph 中间件（动态切换提示词）
-   ↓
-能力层      RAG（混合检索+重排）· Tools 工具
-   ↓
-模型层      DeepSeek（可 mock）· Embedding（mock）
-   ↓
-记忆层      短期（会话）· 长期（用户画像）
-
-横切关注点（贯穿所有层）：安全 · 可观测 · 评估 · 上下文工程
-```
-
-## 二、目录结构
-
-```
-th_agent/
-├── app/
-│   ├── main.py               # FastAPI 入口
-│   ├── api/agent_routes.py   # 路由层（/api/chat）
-│   ├── core/                 # 配置 + LLM 客户端 + Embedding
-│   ├── agent/                # 编排层：create_agent + 中间件
-│   ├── prompt/               # 提示词工程（含查询重写）
-│   ├── tools/                # 工具层：报告/数据/RAG 工具
-│   ├── rag/                  # RAG：向量库(Chroma/Mock)+混合检索+重排
-│   ├── memory/               # 记忆层：短期 + 长期
-│   ├── context/              # 上下文工程：预算/窗口/组装
-│   ├── security/             # 安全：注入防护/脱敏/权限
-│   ├── observability/        # 可观测：trace/日志
-│   └── eval/                 # 评估：Evals 骨架
-├── data/mock_data.py         # 假数据（对齐真实格式）
-├── frontend/app.py           # Streamlit 前端
-├── requirements.txt
-├── .env.example
-└── README.md
+```text
+FastAPI / Streamlit
+        |
+API、JWT、会话校验、文件上传
+        |
+Agent Orchestrator (LangGraph create_agent)
+        |-- Middleware: 工具权限、重试、摘要压缩、人工审批
+        |-- ContextManager: 上下文组装与 Token 预算
+        |-- Query Rewriter: 仅生成检索专用查询，不覆盖用户原始输入
+        |
+能力层
+  |-- Tools: 业务数据 / 报告 / RAG / MCP
+  |-- RAG: 文档加载、混合检索、RRF、重排、向量库
+  |-- Memory: 短期会话检查点 / 结构化长期记忆
+        |
+存储层
+  |-- LangGraph Checkpointer: SQLite 或 PostgreSQL
+  |-- Session Store: SQLite
+  |-- Long-term Memory: SQLite，或可选 Chroma
+  |-- Document Vector Store: Mock 或 Chroma
 ```
 
-## 三、组件清单
+### 关键模块
 
-| 组件 | 位置 | 说明 |
-|---|---|---|
-| LLM | app/core/llm_client.py | DeepSeek（OpenAI 兼容），无 key 自动 mock |
-| Embedding | app/core/embedding.py | Mock（hash 伪向量，可换真实模型） |
-| 提示词 | app/prompt/ | 系统提示词 + 报告提示词 + 查询重写 |
-| 工具 | app/tools/ | 数据查询、报告生成、RAG 检索 |
-| RAG | app/rag/ | 混合检索（关键词+向量+RRF）+ 重排，向量库支持 Chroma/Mock |
-| 记忆 | app/memory/ | 短期（会话）+ 长期（画像） |
-| 上下文工程 | app/context/ | 预算/窗口/组装 |
-| 安全 | app/security/ | 注入防护/脱敏/工具权限 |
-| 可观测 | app/observability/ | trace/日志/token 统计 |
-| 评估 | app/eval/ | RAG 评估 + 答案评估骨架 |
-| 编排 | app/agent/ | create_agent + 3 种中间件 |
+| 模块 | 责任 |
+|---|---|
+| `app/agent/` | Agent 编排、中间件、工具调用策略 |
+| `app/context/` | Token 预算、上下文组装、上下文管理入口 |
+| `app/memory/` | 长期记忆提炼、检索、持久化和删除 |
+| `app/core/session_store.py` | SQLite 会话元数据、用户隔离与生命周期 |
+| `app/rag/` | 向量库、混合检索、重排 |
+| `app/security/` | 注入检测、敏感信息脱敏、工具权限 |
+| `app/api/` | FastAPI 接口 |
+| `tests/` | 上下文预算、会话和记忆隔离测试 |
 
-## 四、两个业务场景
+## 2. 上下文治理
 
-1. **投研问答**：问"贵州茅台基本面怎么样" → Agent 查数据 + 检索研报 → 回答
-2. **报告生成**：说"帮我生成贵州茅台的异动报告" → Agent 查异动数据 → 中间件自动切换报告提示词 → 生成正式报告
+上下文治理由多个职责清晰的组件协作完成，而不是简单截断整个对话：
 
-场景切换靠 `@dynamic_prompt` 中间件：工具调用时打标记，下次调模型前自动切换提示词。
+1. **TokenBudgetManager**：优先使用 tiktoken 计数；不可用或模型不受支持时采用保守的中英混合估算。预算会预留输出 Token 和安全余量。
+2. **ContextAssembler**：按优先级分配动态上下文预算，决定哪些可选上下文进入系统提示词。
+3. **ContextManager**：统一组装当前任务状态、检索专用查询和相关长期记忆。
+4. **SummarizationMiddleware**：负责压缩较早的对话消息，保留最近消息；阈值通过环境变量配置。
+5. **工具结果治理**：对经过工具中间件返回的 ToolMessage 执行长度限制，避免超长搜索结果挤占上下文。
+6. **查询重写**：重写结果只用于检索上下文，用户真实输入仍保留在会话历史中，避免多轮对话语义被改写污染。
 
-## 五、启动方式
+Token 计数属于预算估算，供应商响应中的 usage 才是实际用量。上下文窗口配置应与正在使用的模型能力匹配。
 
-### 1. 安装依赖（黑马环境基础上新增）
+## 3. 记忆与持久化
 
-```bash
-pip install fastapi "uvicorn[standard]" langchain-openai python-dotenv
+### 短期记忆和会话
+
+会话元数据由 SQLite 保存，进程重启后不会丢失。LangGraph Checkpointer 默认使用 SQLite：
+- `CHECKPOINTER_BACKEND=sqlite`：适合单机或单实例部署。
+- `CHECKPOINTER_BACKEND=postgres`：适合多实例部署，需设置 `DATABASE_URL`。
+- `CHECKPOINTER_BACKEND=inmemory`：仅用于测试或明确接受重启丢失数据的演示场景。
+
+同一会话的 Agent 操作按 `user_id:session_id` 串行化，避免并发请求竞争同一个 Checkpointer thread。
+
+### 长期记忆
+
+长期记忆默认使用 SQLite 结构化存储：
+- 每条记忆具有稳定 key、类型、置信度、更新时间和来源会话。
+- 同一用户、同一 key 的新事实执行 upsert，避免旧值与新值长期并存。
+- 检索按用户隔离，且只向模型注入命中当前查询的相关记忆。
+- 提炼只根据用户明确表达的消息，不把助手推断或工具输出当成用户事实。
+- 提供删除接口：`DELETE /api/memory/{memory_id}`。
+
+可通过 `MEMORY_STORE_BACKEND=chroma` 切换 Chroma 语义检索，但必须启用真实 Embedding 并配置对应 API Key。Mock 内存存储只用于测试。
+
+## 4. 环境要求
+
+- Python 3.10 或更高版本
+- 建议使用独立虚拟环境
+- 使用真实模型时需要兼容 OpenAI API 的 DeepSeek Key
+- PostgreSQL Checkpointer 需要可访问的 PostgreSQL 服务
+
+## 5. 安装与启动
+
+### Windows PowerShell
+
+```powershell
+py -3.10 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+Copy-Item .env.example .env
 ```
 
-### 2. 配置 DeepSeek（可选）
+编辑 `.env`，至少在本地运行时可保留空的 `DEEPSEEK_API_KEY`，Agent 会使用 Mock LLM。默认 Checkpointer 和长期记忆使用 SQLite。
 
-复制 `.env.example` 为 `.env`，填入 API Key：
+启动 API：
 
-```
-DEEPSEEK_API_KEY=你的key
-```
-
-> 不配 key 也能跑（自动 Mock 模式，返回预设假回复，流程完整可演示）。
-
-### 3. 启动后端
-
-```bash
+```powershell
 uvicorn app.main:app --reload --port 8000
 ```
 
-### 4. 启动前端（另开一个终端）
+另开终端启动前端：
 
-```bash
+```powershell
 streamlit run frontend/app.py
 ```
 
-浏览器打开 Streamlit 地址即可对话。
+健康检查：`http://127.0.0.1:8000/`
+接口文档：`http://127.0.0.1:8000/docs`
 
-## 六、向量库 / Mock 切换
+## 6. 常用配置
 
-| 环节 | 默认（Mock） | 真实模式 |
+| 变量 | 默认值 | 说明 |
 |---|---|---|
-| LLM | 无 key 时 FakeListChatModel 返回预设回复 | 配 `DEEPSEEK_API_KEY` 后调 DeepSeek |
-| 数据库 | data/mock_data.py 返回假数据 | （本项目不建表，可自行替换） |
-| 向量库 | MockVectorStore 内存检索 | 配 `USE_REAL_VECTOR_STORE=true` 后走 Chroma |
-| Embedding/Rerank | 假向量/假分数 | 换真实 Embedding / Rerank 模型 |
+| `APP_ENV` | development | production 时拒绝演示登录 |
+| `CHECKPOINTER_BACKEND` | sqlite | inmemory / sqlite / postgres |
+| `DATABASE_URL` | 空 | PostgreSQL Checkpointer 连接串 |
+| `MEMORY_STORE_BACKEND` | sqlite | sqlite / chroma / memory |
+| `ENABLE_LONG_TERM_MEMORY` | true | 是否检索和注入长期记忆 |
+| `CONTEXT_WINDOW_TOKENS` | 32768 | 模型上下文窗口配置 |
+| `MAX_OUTPUT_TOKENS` | 4096 | 输出 Token 预留/限制 |
+| `CONTEXT_RESERVE_TOKENS` | 1024 | 安全余量 |
+| `MAX_TOOL_RESULT_TOKENS` | 3000 | 单个工具结果上限 |
+| `SUMMARY_TRIGGER_TOKENS` | 12000 | 对话摘要触发阈值 |
+| `SUMMARY_KEEP_MESSAGES` | 12 | 摘要后保留最近消息数 |
+| `MAX_UPLOAD_BYTES` | 20971520 | 单文件上传大小上限 |
 
-**切换到 Chroma**：在 `.env` 中设置 `USE_REAL_VECTOR_STORE=true` 即可，文档会自动写入并持久化到 `chroma_db/` 目录。
+启用 Chroma 文档向量库时，同时设置：
 
-将来替换真实实现时，只需改对应模块内部，**下游调用方无需改动**。
+```dotenv
+USE_REAL_VECTOR_STORE=true
+USE_REAL_EMBEDDING=true
+EMBEDDING_BASE_URL=https://your-embedding-provider.example/v1
+EMBEDDING_MODEL=your-embedding-model
+EMBEDDING_API_KEY=your-embedding-key
+```
+
+如使用 Chroma 作为长期记忆后端，还需设置 `MEMORY_STORE_BACKEND=chroma`。
+
+启用 PostgreSQL Checkpointer：
+
+```dotenv
+CHECKPOINTER_BACKEND=postgres
+DATABASE_URL=postgresql://user:password@host:5432/database?sslmode=require
+```
+
+## 7. API 主要接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/login` | 本地演示登录，生产环境拒绝启用 |
+| POST | `/api/session` | 创建会话 |
+| GET | `/api/sessions` | 当前用户会话列表 |
+| DELETE | `/api/session` | 结束会话并触发长期记忆提炼 |
+| POST | `/api/chat` | 非流式问答 |
+| POST | `/api/chat/stream` | SSE 流式问答 |
+| POST | `/api/chat/approve` | 人工审批后恢复 |
+| POST | `/api/upload` | 上传知识库文件 |
+| GET | `/api/memory` | 查看当前用户记忆 |
+| DELETE | `/api/memory/{memory_id}` | 删除当前用户的一条长期记忆 |
+| GET | `/api/trace` | 可观测状态 |
+
+除健康检查外，业务 API 需要使用 Bearer Token。当前登录是演示用途，不是生产认证方案；部署前必须接入真实身份提供方，并配置足够强度的 JWT Secret。
+
+## 8. 测试
+
+```bash
+python -m compileall -q app tests
+pytest -q
+```
+
+## 9. 安全与部署说明
+
+- 不要提交 `.env`、真实 API Key、JWT Secret、数据库文件或向量库目录。
+- 如果曾经把真实凭证提交到公开仓库，应立即轮换对应密钥；仅从最新版本删除文件并不能清除 Git 历史中的旧内容。
+- 生产环境必须设置强随机 `JWT_SECRET`、启用真实身份认证，并建议使用 PostgreSQL Checkpointer。
+- 当前 Mock 业务数据、演示登录、Mock Reranker 不是生产业务服务；实际投研数据源和模型质量需在目标环境中验证。
+- SQLite 默认适用于单机单实例；多 worker/多实例请使用 PostgreSQL Checkpointer 和外部共享基础设施。

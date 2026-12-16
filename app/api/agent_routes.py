@@ -22,7 +22,7 @@ FastAPI 路由，对外暴露 Agent 的 HTTP 接口。
 - 前端不直接伪造这两个标识，chat 时会校验 session_id 归属，防止串号越权
 """
 import json
-import shutil
+import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
@@ -87,9 +87,14 @@ def login(request: LoginRequest):
     Returns:
         dict: access_token 和 token_type
     """
-    # 真实项目：验证凭据（DB 查询 + 密码哈希比对）
-    # 本项目：直接签发（注释说明真实校验点）
-    token = create_access_token(request.username)
+    if config.APP_ENV == "production":
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="演示登录未实现真实凭据校验，生产环境必须接入身份提供方",
+        )
+    if not request.username.strip() or not request.password:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="用户名和密码不能为空")
+    token = create_access_token(request.username.strip())
     return {"access_token": token, "token_type": "bearer"}
 
 
@@ -135,7 +140,9 @@ def end_session(
     # 校验会话归属：防止对他人会话触发提炼（越权）
     if not session_store.exists(user_id, request.session_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="会话不存在")
-    # 响应返回后在后台线程跑全量提炼（内部再经单线程 executor 串行执行）
+    # 标记结束保持幂等，重复 DELETE 不会重复触发长期记忆提炼。
+    if not session_store.mark_ended(user_id, request.session_id):
+        return {"status": "session_ended", "memory_extraction": "already_queued_or_ended"}
     background_tasks.add_task(agent.extract_session_memory, user_id, request.session_id)
     return {"status": "session_ended", "memory_extraction": "queued"}
 
@@ -168,17 +175,23 @@ def upload_documents(
 
     accepted, rejected = [], []
     for f in files:
-        ext = Path(f.filename).suffix.lower()
+        original_name = Path((f.filename or "upload").replace("\\\\", "/")).name
+        ext = Path(original_name).suffix.lower()
         if ext not in SUPPORTED_EXTENSIONS:
-            rejected.append({"filename": f.filename, "reason": "不支持的文件类型"})
+            rejected.append({"filename": original_name, "reason": "不支持的文件类型"})
             continue
-        # 先落盘再入队：BackgroundTasks 在响应返回后才读文件，
-        # 若不落盘，UploadFile 随请求结束被关闭，后台就取不到内容了
-        dest = upload_dir / f.filename
-        with dest.open("wb") as out:
-            shutil.copyfileobj(f.file, out)
-        accepted.append(f.filename)
-        background_tasks.add_task(ingest_document, str(dest), f.filename)
+        payload = f.file.read(config.MAX_UPLOAD_BYTES + 1)
+        if len(payload) > config.MAX_UPLOAD_BYTES:
+            rejected.append({
+                "filename": original_name,
+                "reason": f"文件超过 {config.MAX_UPLOAD_BYTES} 字节限制",
+            })
+            continue
+        stored_name = f"{uuid.uuid4().hex}{ext}"
+        dest = upload_dir / stored_name
+        dest.write_bytes(payload)
+        accepted.append(original_name)
+        background_tasks.add_task(ingest_document, str(dest), original_name)
 
     return {
         "status": "uploading",
@@ -220,8 +233,8 @@ def chat(request: ChatRequest, user_id: str = Depends(get_current_user)):
         ChatResponse: status="done" 返回回答；status="pending_approval" 表示命中人工审批
     """
     # 校验 session_id 归属：防止伪造他人会话（越权）
-    if not session_store.exists(user_id, request.session_id):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="会话不存在")
+    if not session_store.is_active(user_id, request.session_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="会话不存在或已结束")
     result = agent.execute(request.query, user_id=user_id, session_id=request.session_id)
     return ChatResponse(**result)
 
@@ -241,8 +254,8 @@ def approve(request: ApproveRequest, user_id: str = Depends(get_current_user)):
     Returns:
         ChatResponse: 恢复执行后的结果
     """
-    if not session_store.exists(user_id, request.session_id):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="会话不存在")
+    if not session_store.is_active(user_id, request.session_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="会话不存在或已结束")
     if request.decision not in ("approve", "reject"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -273,8 +286,8 @@ def chat_stream(request: ChatRequest, user_id: str = Depends(get_current_user)):
     Returns:
         StreamingResponse: SSE 流
     """
-    if not session_store.exists(user_id, request.session_id):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="会话不存在")
+    if not session_store.is_active(user_id, request.session_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="会话不存在或已结束")
 
     def event_gen():
         for delta in agent.execute_stream(request.query, user_id=user_id, session_id=request.session_id):
@@ -323,5 +336,13 @@ def memory(user_id: str = Depends(get_current_user), session_id: str = "default"
         "user_id": user_id,
         "session_id": session_id,
         "short_term": short_term,
-        "long_term": long_term_memory.store.get_all(user_id),
+        "long_term": long_term_memory.get_all(user_id),
     }
+
+
+@router.delete("/memory/{memory_id}")
+def delete_memory(memory_id: str, user_id: str = Depends(get_current_user)):
+    """删除当前用户自己的指定长期记忆。"""
+    if not long_term_memory.delete(memory_id, user_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="记忆不存在")
+    return {"status": "deleted", "memory_id": memory_id}
