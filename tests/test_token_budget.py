@@ -38,3 +38,23 @@ def test_allocate_prioritizes_required_context_and_drops_low_priority():
     assert "working" in result.included
     assert result.used_tokens <= 40
     assert result.dropped
+
+
+def test_count_messages_includes_tool_arguments_and_image_cost():
+    manager = TokenBudgetManager(
+        context_window_tokens=4096,
+        max_output_tokens=512,
+        reserve_tokens=256,
+    )
+    plain = [{"role": "assistant", "content": "ok"}]
+    with_tool = [{
+        "role": "assistant",
+        "content": "ok",
+        "tool_calls": [{"name": "search", "args": {"query": "复杂检索参数" * 30}}],
+    }]
+    with_image = [{
+        "role": "user",
+        "content": [{"type": "image_url", "image_url": {"url": "https://example.invalid/a.png"}}],
+    }]
+    assert manager.count_messages(with_tool) > manager.count_messages(plain)
+    assert manager.count_messages(with_image) >= 1028

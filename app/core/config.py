@@ -41,7 +41,6 @@ class Config:
     MEMORY_DB_PATH = Path(os.getenv("MEMORY_DB_PATH", str(PROJECT_ROOT / "data" / "memories.sqlite3")))
     ENABLE_LONG_TERM_MEMORY = _bool("ENABLE_LONG_TERM_MEMORY", "true")
     MEMORY_TOP_K = max(1, int(os.getenv("MEMORY_TOP_K", "5")))
-    MEMORY_SIMILARITY_THRESHOLD = float(os.getenv("MEMORY_SIMILARITY_THRESHOLD", "0.88"))
 
     CONTEXT_WINDOW_TOKENS = max(2048, int(os.getenv("CONTEXT_WINDOW_TOKENS", "32768")))
     MAX_OUTPUT_TOKENS = max(256, int(os.getenv("MAX_OUTPUT_TOKENS", "4096")))
@@ -86,8 +85,6 @@ class Config:
             raise ValueError("Chroma 向量存储必须启用真实 Embedding 并配置 EMBEDDING_API_KEY")
         if self.CONTEXT_RESERVE_TOKENS + self.MAX_OUTPUT_TOKENS >= self.CONTEXT_WINDOW_TOKENS:
             raise ValueError("MAX_OUTPUT_TOKENS + CONTEXT_RESERVE_TOKENS 必须小于 CONTEXT_WINDOW_TOKENS")
-        if self.JWT_ALGORITHM not in {"HS256", "HS384", "HS512"}:
-            raise ValueError("当前实现仅支持 HMAC JWT 算法：HS256/HS384/HS512")
         if self.APP_ENV == "production" and (
             self.JWT_SECRET.startswith("replace-with-") or len(self.JWT_SECRET) < 32
         ):

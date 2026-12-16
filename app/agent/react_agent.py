@@ -4,22 +4,22 @@ Agent 主类
 单 Agent，把项目里所有组件串联进一条完整执行链路。
 
 【执行链路】（execute 方法）
-输入 → ①注入防护（命中直接短路拦截：不进模型、不写会话历史）→ ②脱敏 → ③查询重写（按需触发）
-     → ④Agent 执行（ReAct 循环，含工具权限校验 + 上下文压缩 + 动态提示词 + 长期记忆注入）
-     → ⑤输出脱敏 → 返回
+输入 → ①注入防护（命中短路）→ ②脱敏 → ③检索专用查询重写（保留原始用户问题）
+     → ④Agent 执行（工具权限、Token 预算、摘要压缩、动态提示词、长期记忆）
+     → ⑤输出脱敏与泄露检测 → 返回
 
 【长期记忆提炼时机】不在每轮对话后提炼（每条消息省 1 次提炼 LLM 调用），
 改为"会话结束"时由 API 层 DELETE /api/session 挂 FastAPI BackgroundTasks
 对该会话全量历史提炼一次（见 extract_session_memory）。
 
-【短期记忆】用 LangGraph 的 checkpointer（InMemorySaver）实现：
-- checkpointer 按 thread_id 自动累积每次会话的 messages，多轮历史自动进 prompt
-- thread_id = f"{user_id}:{session_id}"，实现"会话级"隔离：
-  同一用户不同会话各自累积历史，新会话从头开始（session_id 由后端生成）
-- InMemorySaver 是内存版、进程重启即丢；生产换 SqliteSaver/RedisSaver 即可持久化
+【短期记忆】用 LangGraph Checkpointer 实现：
+- 默认 SQLite 持久化；生产多实例可切换 PostgreSQL，InMemorySaver 仅用于测试
+- thread_id = f"{user_id}:{session_id}"，实现用户与会话双重隔离
+- 同一 thread 的执行、流式响应和审批恢复串行化，避免并发写入竞争
 
-【长期记忆】两条路径，按 user_id 隔离：
-- 写路径：会话结束时从该会话全量历史提炼稳定事实，写入持久化库（Chroma）
+【长期记忆】按 user_id 隔离：
+- 写路径：会话结束时，仅从用户明确表达的消息提炼结构化事实，默认写入 SQLite
+- 记忆按稳定 key 更新，支持检索、枚举和删除；Chroma 是可选语义后端
 - 读路径：每次调模型前，由 @dynamic_prompt 中间件检索该用户相关记忆，
   拼进系统提示词（临时、不写回 state，见 app/agent/middleware.py）
 
@@ -90,6 +90,7 @@ REWRITE_TRIGGERS = re.compile(
     r"(它|他|她|这个|那个|这些|那些|刚才|前面|上面|之前说|上述|以上|接着|继续|然后呢)"
 )
 REWRITE_MIN_LEN = 10  # 过短残句（如"那现在呢？"）大概率依赖上文，需要补全
+# 仅重写检索上下文；会话历史始终保存脱敏后的原始用户问题。
 
 
 def _serialize_by_thread(fn):
@@ -152,8 +153,7 @@ class ThAgent:
 
         checkpointer：短期记忆的实现，按 thread_id 累积会话消息。
         """
-        # 短期记忆：InMemorySaver（内存版 checkpointer，进程重启即丢）
-        # 生产环境换成 SqliteSaver / RedisSaver / PostgresSaver 即可持久化（只改这一行）
+        # 默认持久化 Checkpointer 可配置为 SQLite / PostgreSQL；内存版本仅供测试。
         self._thread_locks: dict[str, RLock] = {}
         self._thread_locks_guard = Lock()
         self._checkpointer_cm = None
@@ -356,7 +356,7 @@ class ThAgent:
             thread_id: 会话线程标识（短期历史，用于查询重写的指代消解）
 
         Returns:
-            Optional[str]: 处理后的查询；检测到注入攻击时返回 None（调用方应短路返回）
+            Optional[tuple[str, str]]: (脱敏后的原始输入, 检索专用查询)；注入攻击返回 None
         """
         if detect_injection(query):                        # ① 注入防护：命中直接终止
             logger.warning("[security] 检测到提示词注入，已短路拦截")
@@ -387,8 +387,9 @@ class ThAgent:
         """
         会话结束时的长期记忆提炼（写路径入口，全量提炼）。
 
-        从 checkpointer 取该会话（thread_id = user_id:session_id）的完整历史，
-        一次性提交后台提炼。每轮对话不再触发任何提炼 LLM 调用，
+        从 checkpointer 取该会话（thread_id = user_id:session_id）的历史，
+        只把用户明确表达的消息提交提炼，不将助手推断或工具结果写成用户事实。
+        每轮对话不再触发任何提炼 LLM 调用，
         只在会话结束时按"会话"计费一次，且全量上下文在手、提炼质量更高。
 
         由 API 层 DELETE /api/session 用 FastAPI BackgroundTasks 调起：
@@ -410,8 +411,7 @@ class ThAgent:
             return
         logger.info(f"[long term memory] 会话结束，开始全量提炼（{len(messages)} 条消息）")
 
-        # 主线程只拼文本（廉价），把真正调 LLM 的提炼提交到后台线程，不阻塞主流程
-        # Only explicit user utterances are eligible facts; do not learn assistant guesses or tool output.
+        # 主线程只提取用户消息文本（廉价），真正调 LLM 的提炼放入后台线程。
         lines = [
             f"用户：{_to_text(m.content)}"
             for m in messages

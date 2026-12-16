@@ -12,8 +12,6 @@ from typing import Iterable, Mapping, Any
 
 
 _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
-_LATIN_RE = re.compile(r"[A-Za-z0-9_]+")
-
 
 @dataclass(frozen=True)
 class BudgetResult:
