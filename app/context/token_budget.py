@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 from dataclasses import dataclass
@@ -12,6 +13,8 @@ from typing import Iterable, Mapping, Any
 
 
 _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_LATIN_RE = re.compile(r"[A-Za-z0-9_]+")
+
 
 @dataclass(frozen=True)
 class BudgetResult:
@@ -66,19 +69,46 @@ class TokenBudgetManager:
         return cjk + math.ceil(latin_chars / 4)
 
     def count_messages(self, messages: Iterable[Any]) -> int:
+        """估算消息正文、工具调用参数和多模态占位的 Token 成本。"""
         total = 0
         for message in messages or []:
-            content = getattr(message, "content", None)
-            if content is None and isinstance(message, Mapping):
+            if isinstance(message, Mapping):
                 content = message.get("content", "")
-            if isinstance(content, str):
-                total += self.count_text(content) + 4
-            elif isinstance(content, list):
-                total += self.count_text(" ".join(
-                    str(part.get("text", "")) for part in content if isinstance(part, dict)
-                )) + 4
+                tool_calls = message.get("tool_calls") or []
+                additional = message.get("additional_kwargs") or {}
             else:
-                total += self.count_text(str(content or "")) + 4
+                content = getattr(message, "content", "")
+                tool_calls = getattr(message, "tool_calls", None) or []
+                additional = getattr(message, "additional_kwargs", None) or {}
+
+            total += 4  # role / message framing overhead
+            if isinstance(content, str):
+                total += self.count_text(content)
+            elif isinstance(content, list):
+                text_parts = []
+                media_parts = 0
+                for part in content:
+                    if isinstance(part, dict):
+                        if part.get("text"):
+                            text_parts.append(str(part["text"]))
+                        elif part.get("type") in {"image", "image_url"}:
+                            # 图像成本由模型分辨率和 detail 决定，使用保守占位估算。
+                            media_parts += 1024
+                    else:
+                        text_parts.append(str(part))
+                total += self.count_text(" ".join(text_parts)) + media_parts
+            else:
+                total += self.count_text(str(content or ""))
+
+            if tool_calls:
+                try:
+                    total += self.count_text(json.dumps(tool_calls, ensure_ascii=False, default=str))
+                except (TypeError, ValueError):
+                    total += self.count_text(str(tool_calls))
+            if additional:
+                function_call = additional.get("function_call")
+                if function_call:
+                    total += self.count_text(json.dumps(function_call, ensure_ascii=False, default=str))
         return total
 
     def truncate(self, text: str, max_tokens: int, suffix: str = "\n…（内容已按上下文预算截断）") -> str:

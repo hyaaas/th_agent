@@ -43,7 +43,7 @@ def get_stock_abnormal(code: str = "") -> str:
 
 
 @tool(description="查询基金/股票基础信息。入参 code 为股票代码（如 600519）。")
-def get_stock_abnormal(code: str) -> str:
+def get_fund_info(code: str) -> str:
     """
     查询基金/股票基础信息工具。
 

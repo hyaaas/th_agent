@@ -92,8 +92,8 @@ def login(request: LoginRequest):
             status_code=status.HTTP_501_NOT_IMPLEMENTED,
             detail="演示登录未实现真实凭据校验，生产环境必须接入身份提供方",
         )
-    if not request.username.strip() or not request.password:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="用户名和密码不能为空")
+    if not request.username.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="用户名不能为空")
     token = create_access_token(request.username.strip())
     return {"access_token": token, "token_type": "bearer"}
 
